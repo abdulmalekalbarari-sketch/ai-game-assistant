@@ -127,7 +127,14 @@ data class CalibrationProfile(
     val gridColumns: Int = 5,
     val gridRows: Int = 6,
     val cellPaddingRatio: Float = 0.12f
-)
+) {
+    constructor(gameId: GameId, boardRegion: NormalizedRect, gridColumns: Int, gridRows: Int) : this(
+        gameId = gameId,
+        boardRegion = boardRegion,
+        gridColumns = gridColumns,
+        gridRows = gridRows
+    )
+}
 
 /**
  * Structured touch actions executed via Android AccessibilityService GestureDescription.
