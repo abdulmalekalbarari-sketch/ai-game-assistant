@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI Game Assistant</string>
+    <string name="accessibility_service_label">AI Game Assistant Touch Automation</string>
+    <string name="accessibility_service_description">Executes user-authorized taps and gestures on visible game boards when Assisted or Automatic mode is active. Does not read Telegram messages or collect credentials.</string>
+    <string name="notification_channel_capture">Screen Capture Assistant</string>
+    <string name="notification_capture_title">AI Game Assistant is observing the game</string>
+    <string name="notification_capture_text">Tap Stop to end screen capture immediately.</string>
+    <string name="action_stop">Stop</string>
+</resources>

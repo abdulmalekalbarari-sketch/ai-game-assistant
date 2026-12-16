@@ -1,0 +1,574 @@
+package com.aigameassistant.telegram.games.memory
+
+import com.aigameassistant.telegram.domain.model.ActionVerificationResult
+import com.aigameassistant.telegram.domain.model.CalibrationProfile
+import com.aigameassistant.telegram.domain.model.EngineStatus
+import com.aigameassistant.telegram.domain.model.GameId
+import com.aigameassistant.telegram.domain.model.GameState
+import com.aigameassistant.telegram.domain.model.LegalMove
+import com.aigameassistant.telegram.domain.model.NormalizedPoint
+import com.aigameassistant.telegram.domain.model.NormalizedRect
+import com.aigameassistant.telegram.domain.model.ScoredMove
+import com.aigameassistant.telegram.domain.model.TouchAction
+import com.aigameassistant.telegram.domain.model.TurnOwner
+import com.aigameassistant.telegram.domain.plugin.GamePlugin
+import com.aigameassistant.telegram.vision.ComputerVisionEngine
+import com.aigameassistant.telegram.vision.FrameData
+import com.aigameassistant.telegram.vision.VisualSignature
+import kotlin.math.abs
+
+enum class CardSlotStatus {
+    UNKNOWN_FACE_DOWN,
+    KNOWN_FACE_DOWN,
+    CURRENTLY_REVEALED,
+    COLLECTED
+}
+
+data class CardSlotState(
+    val positionId: Int,
+    val row: Int,
+    val col: Int,
+    val status: CardSlotStatus,
+    val symbolGroupId: Int? = null,
+    val lastSignature: VisualSignature? = null,
+    val seenCount: Int = 0
+)
+
+data class MemoryDebugBoardState(
+    val columns: Int = 5,
+    val rows: Int = 6,
+    val slots: List<CardSlotState>,
+    val knownPairsCount: Int,
+    val collectedPairsCount: Int,
+    val playerPairs: Int,
+    val opponentPairs: Int,
+    val consecutiveTimeouts: Int,
+    val remainingSeconds: Float,
+    val highlightedTargetIds: List<Int> = emptyList()
+)
+
+/**
+ * Complete, end-to-end Memory Game (ذاكرة) Engine.
+ *
+ * Specifications implemented:
+ * - 5 columns x 6 rows = 30 cards (15 matching pairs).
+ * - First player to collect 8 pairs wins.
+ * - 15-second turn limit with configurable safety margin; 3 consecutive timeouts = loss.
+ * - Dynamic card-back calibration (never assumes card images in advance).
+ * - Robust visual identity matching (64-bit dHash + 48-bin RGB histogram) tolerant to
+ *   slight scaling, animation, and Telegram WebView compression.
+ * - Optimal memory strategy:
+ *   1. If a known pair exists among uncollected face-down cards -> play both immediately.
+ *   2. If 1 card is currently revealed and its partner is in memory -> tap the partner immediately.
+ *   3. Otherwise explore an unknown uncollected face-down card to maximize information gain.
+ * - Never selects an already collected card.
+ */
+class MemoryGameEngine(
+    private val vision: ComputerVisionEngine = ComputerVisionEngine(),
+    var similarityThreshold: Float = 0.80f,
+    var turnLimitSeconds: Float = 15.0f,
+    var safetyMarginSeconds: Float = 2.5f
+) : GamePlugin {
+
+    override val id: GameId = GameId.MEMORY
+    override val nameAr: String = "ذاكرة"
+    override val nameEn: String = "Memory"
+    override val shortDescriptionAr: String = "شبكة 5×6 (30 بطاقة) — تتبع بصري ذكي للأزواج ومؤقت 15 ثانية"
+    override val shortDescriptionEn: String = "5x6 grid (30 cards) — visual pair memory & 15s timer strategy"
+    override val status: EngineStatus = EngineStatus.IMPLEMENTED
+
+    override val defaultCalibration: CalibrationProfile = CalibrationProfile(
+        gameId = GameId.MEMORY,
+        boardRegion = NormalizedRect(0.04f, 0.20f, 0.96f, 0.82f),
+        timerRegion = NormalizedRect(0.35f, 0.12f, 0.65f, 0.18f),
+        scoreRegion = NormalizedRect(0.05f, 0.06f, 0.95f, 0.12f),
+        gridColumns = COLUMNS,
+        gridRows = ROWS,
+        cellPaddingRatio = 0.12f
+    )
+
+    private val slots = Array(TOTAL_CARDS) { idx ->
+        CardSlotState(
+            positionId = idx,
+            row = idx / COLUMNS,
+            col = idx % COLUMNS,
+            status = CardSlotStatus.UNKNOWN_FACE_DOWN
+        )
+    }
+
+    private val symbolPrototypes = mutableMapOf<Int, VisualSignature>()
+    private var nextSymbolGroupId = 1
+
+    private var cardBackReference: VisualSignature? = null
+    private var emptySlotReference: VisualSignature? = null
+
+    private var playerPairs: Int = 0
+    private var opponentPairs: Int = 0
+    private var currentTurn: TurnOwner = TurnOwner.PLAYER
+    private var turnStartedAtMs: Long = 0L
+    private var consecutiveTimeouts: Int = 0
+    private var lastRevealedPair: Pair<Int, Int>? = null
+    private var lastHighlightedTargets: List<Int> = emptyList()
+
+    override fun resetState() {
+        for (i in 0 until TOTAL_CARDS) {
+            slots[i] = CardSlotState(
+                positionId = i,
+                row = i / COLUMNS,
+                col = i % COLUMNS,
+                status = CardSlotStatus.UNKNOWN_FACE_DOWN
+            )
+        }
+        symbolPrototypes.clear()
+        nextSymbolGroupId = 1
+        cardBackReference = null
+        emptySlotReference = null
+        playerPairs = 0
+        opponentPairs = 0
+        currentTurn = TurnOwner.PLAYER
+        turnStartedAtMs = 0L
+        consecutiveTimeouts = 0
+        lastRevealedPair = null
+        lastHighlightedTargets = emptyList()
+    }
+
+    /**
+     * Direct programmatic state injection for unit testing or hybrid calibration.
+     */
+    fun recordObservedCard(positionId: Int, signature: VisualSignature, isCollected: Boolean = false) {
+        require(positionId in 0 until TOTAL_CARDS)
+        if (isCollected) {
+            slots[positionId] = slots[positionId].copy(
+                status = CardSlotStatus.COLLECTED,
+                lastSignature = signature
+            )
+            return
+        }
+        val groupId = matchOrRegisterSymbol(signature)
+        slots[positionId] = slots[positionId].copy(
+            status = CardSlotStatus.CURRENTLY_REVEALED,
+            symbolGroupId = groupId,
+            lastSignature = signature,
+            seenCount = slots[positionId].seenCount + 1
+        )
+    }
+
+    fun markCardsFaceDown(vararg positionIds: Int) {
+        for (pos in positionIds) {
+            if (pos in 0 until TOTAL_CARDS && slots[pos].status != CardSlotStatus.COLLECTED) {
+                val hasMemory = slots[pos].symbolGroupId != null
+                slots[pos] = slots[pos].copy(
+                    status = if (hasMemory) CardSlotStatus.KNOWN_FACE_DOWN else CardSlotStatus.UNKNOWN_FACE_DOWN
+                )
+            }
+        }
+    }
+
+    fun markPairCollected(posA: Int, posB: Int, byPlayer: Boolean) {
+        if (posA in 0 until TOTAL_CARDS) {
+            slots[posA] = slots[posA].copy(status = CardSlotStatus.COLLECTED)
+        }
+        if (posB in 0 until TOTAL_CARDS) {
+            slots[posB] = slots[posB].copy(status = CardSlotStatus.COLLECTED)
+        }
+        if (byPlayer) {
+            playerPairs++
+            consecutiveTimeouts = 0
+            currentTurn = TurnOwner.PLAYER
+        } else {
+            opponentPairs++
+            currentTurn = TurnOwner.OPPONENT
+        }
+        turnStartedAtMs = System.currentTimeMillis()
+    }
+
+    fun onAttemptFailed(posA: Int, posB: Int) {
+        markCardsFaceDown(posA, posB)
+        currentTurn = if (currentTurn == TurnOwner.PLAYER) TurnOwner.OPPONENT else TurnOwner.PLAYER
+        turnStartedAtMs = System.currentTimeMillis()
+    }
+
+    fun onTurnTimeout(nowMs: Long = System.currentTimeMillis()): Boolean {
+        consecutiveTimeouts++
+        currentTurn = TurnOwner.OPPONENT
+        turnStartedAtMs = nowMs
+        return consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
+    }
+
+    fun setTurnOwner(owner: TurnOwner, nowMs: Long = System.currentTimeMillis()) {
+        if (currentTurn != owner) {
+            currentTurn = owner
+            turnStartedAtMs = nowMs
+        }
+    }
+
+    fun getSlotSnapshot(): List<CardSlotState> = slots.toList()
+
+    fun findKnownMatchingPairs(): List<Pair<Int, Int>> {
+        val byGroup = mutableMapOf<Int, MutableList<Int>>()
+        for (slot in slots) {
+            if (slot.status == CardSlotStatus.KNOWN_FACE_DOWN && slot.symbolGroupId != null) {
+                byGroup.getOrPut(slot.symbolGroupId) { mutableListOf() }.add(slot.positionId)
+            }
+        }
+        val pairs = mutableListOf<Pair<Int, Int>>()
+        for ((_, positions) in byGroup) {
+            if (positions.size >= 2) {
+                pairs.add(positions[0] to positions[1])
+            }
+        }
+        return pairs
+    }
+
+    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        if (turnStartedAtMs == 0L) {
+            turnStartedAtMs = frame.timestampMs
+        }
+
+        val cells = vision.computeGridCells(
+            screenWidth = frame.width,
+            screenHeight = frame.height,
+            boardRegion = calibration.boardRegion,
+            columns = COLUMNS,
+            rows = ROWS,
+            paddingRatio = calibration.cellPaddingRatio
+        )
+
+        val cellSignatures = cells.map { cell -> vision.extractSignature(frame.crop(cell)) }
+
+        // Step 1: Dynamically learn card-back reference from consensus of face-down cards
+        if (cardBackReference == null && cellSignatures.size == TOTAL_CARDS) {
+            cardBackReference = findConsensusCardBack(cellSignatures)
+        }
+
+        val backRef = cardBackReference
+        val currentlyRevealed = mutableListOf<Int>()
+
+        for (idx in 0 until minOf(TOTAL_CARDS, cellSignatures.size)) {
+            val existing = slots[idx]
+            if (existing.status == CardSlotStatus.COLLECTED) continue
+
+            val sig = cellSignatures[idx]
+            val simToBack = backRef?.let { vision.computeSimilarity(sig, it) } ?: 1f
+
+            // Detect empty/collected slot (very low luminance variance & very different from card back)
+            val looksEmpty = sig.luminanceStdDev < 8.5f && simToBack < 0.72f
+            if (looksEmpty) {
+                if (emptySlotReference == null) emptySlotReference = sig
+                slots[idx] = existing.copy(status = CardSlotStatus.COLLECTED, lastSignature = sig)
+                continue
+            }
+
+            val simToEmpty = emptySlotReference?.let { vision.computeSimilarity(sig, it) } ?: 0f
+            if (emptySlotReference != null && simToEmpty >= 0.90f && sig.luminanceStdDev < 12f) {
+                slots[idx] = existing.copy(status = CardSlotStatus.COLLECTED, lastSignature = sig)
+                continue
+            }
+
+            if (simToBack >= 0.84f) {
+                // Card is face down
+                slots[idx] = existing.copy(
+                    status = if (existing.symbolGroupId != null) {
+                        CardSlotStatus.KNOWN_FACE_DOWN
+                    } else {
+                        CardSlotStatus.UNKNOWN_FACE_DOWN
+                    },
+                    lastSignature = sig
+                )
+            } else {
+                // Card is face up (revealed)
+                val groupId = matchOrRegisterSymbol(sig)
+                slots[idx] = existing.copy(
+                    status = CardSlotStatus.CURRENTLY_REVEALED,
+                    symbolGroupId = groupId,
+                    lastSignature = sig,
+                    seenCount = existing.seenCount + 1
+                )
+                currentlyRevealed.add(idx)
+            }
+        }
+
+        // Check if two revealed cards share the same visual identity -> match!
+        if (currentlyRevealed.size == 2) {
+            val a = currentlyRevealed[0]
+            val b = currentlyRevealed[1]
+            val ga = slots[a].symbolGroupId
+            val gb = slots[b].symbolGroupId
+            if (ga != null && ga == gb && lastRevealedPair != (a to b)) {
+                lastRevealedPair = a to b
+                markPairCollected(a, b, byPlayer = (currentTurn == TurnOwner.PLAYER))
+            }
+        } else if (currentlyRevealed.isEmpty()) {
+            lastRevealedPair = null
+        }
+
+        val elapsedSec = ((frame.timestampMs - turnStartedAtMs).coerceAtLeast(0L)) / 1000f
+        val remainingSec = (turnLimitSeconds - elapsedSec).coerceAtLeast(0f)
+        val collectedCards = slots.count { it.status == CardSlotStatus.COLLECTED }
+        val collectedPairs = collectedCards / 2
+        val knownPairs = findKnownMatchingPairs()
+
+        val isWinOrLoss = playerPairs >= WINNING_PAIRS ||
+            opponentPairs >= WINNING_PAIRS ||
+            collectedPairs >= TOTAL_PAIRS ||
+            consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
+
+        val debugState = MemoryDebugBoardState(
+            columns = COLUMNS,
+            rows = ROWS,
+            slots = slots.toList(),
+            knownPairsCount = knownPairs.size,
+            collectedPairsCount = collectedPairs,
+            playerPairs = playerPairs,
+            opponentPairs = opponentPairs,
+            consecutiveTimeouts = consecutiveTimeouts,
+            remainingSeconds = remainingSec,
+            highlightedTargetIds = lastHighlightedTargets
+        )
+
+        val summaryAr = when {
+            playerPairs >= WINNING_PAIRS -> "فوز! تم جمع $playerPairs أزواج"
+            opponentPairs >= WINNING_PAIRS -> "انتهت المباراة — فاز الخصم ($opponentPairs أزواج)"
+            consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS -> "خسارة بسبب 3 انتهاءات وقت متتالية"
+            knownPairs.isNotEmpty() -> "تم اكتشاف ${knownPairs.size} زوج معروف جاهز للجمع"
+            currentlyRevealed.size == 1 -> "بطاقة مكشوفة في الموقع #${currentlyRevealed[0] + 1}"
+            else -> "تم مسح $TOTAL_CARDS بطاقة — تم جمع $collectedPairs/$TOTAL_PAIRS أزواج"
+        }
+
+        val summaryEn = when {
+            playerPairs >= WINNING_PAIRS -> "Victory! Collected $playerPairs pairs"
+            opponentPairs >= WINNING_PAIRS -> "Match over — opponent reached $opponentPairs pairs"
+            consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS -> "Lost due to 3 consecutive timeouts"
+            knownPairs.isNotEmpty() -> "${knownPairs.size} known matching pair(s) ready"
+            currentlyRevealed.size == 1 -> "1 card revealed at slot #${currentlyRevealed[0] + 1}"
+            else -> "Scanned $TOTAL_CARDS cards — $collectedPairs/$TOTAL_PAIRS pairs collected"
+        }
+
+        return GameState(
+            gameId = GameId.MEMORY,
+            timestampMs = frame.timestampMs,
+            turnOwner = currentTurn,
+            playerScore = playerPairs,
+            opponentScore = opponentPairs,
+            remainingTimeSeconds = remainingSec,
+            isGameOver = isWinOrLoss,
+            summaryAr = summaryAr,
+            summaryEn = summaryEn,
+            confidence = if (cardBackReference != null) 0.92f else 0.65f,
+            extras = mapOf(
+                EXTRA_DEBUG_STATE to debugState,
+                EXTRA_REVEALED_IDS to currentlyRevealed,
+                EXTRA_KNOWN_PAIRS to knownPairs
+            )
+        )
+    }
+
+    override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile): List<LegalMove> {
+        if (state.isGameOver) return emptyList()
+
+        val revealed = slots.filter { it.status == CardSlotStatus.CURRENTLY_REVEALED }
+        val selectableFaceDown = slots.filter {
+            it.status == CardSlotStatus.UNKNOWN_FACE_DOWN || it.status == CardSlotStatus.KNOWN_FACE_DOWN
+        }
+
+        if (selectableFaceDown.isEmpty()) return emptyList()
+
+        val moves = mutableListOf<LegalMove>()
+
+        // If 0 cards are revealed and we have a known matching pair, expose direct pair-collection moves
+        if (revealed.isEmpty()) {
+            val knownPairs = findKnownMatchingPairs()
+            for ((posA, posB) in knownPairs) {
+                val ptA = slotCenterNormalized(posA, calibration)
+                val ptB = slotCenterNormalized(posB, calibration)
+                moves.add(
+                    LegalMove(
+                        id = "pair_${posA}_${posB}",
+                        labelAr = "جمع الزوج المعروف (#${posA + 1} و #${posB + 1})",
+                        labelEn = "Collect known pair (#${posA + 1} & #${posB + 1})",
+                        action = TouchAction.Sequence(
+                            steps = listOf(
+                                TouchAction.Tap(ptA, descriptionAr = "فتح البطاقة #${posA + 1}", descriptionEn = "Tap card #${posA + 1}"),
+                                TouchAction.Tap(ptB, descriptionAr = "فتح البطاقة #${posB + 1}", descriptionEn = "Tap card #${posB + 1}")
+                            ),
+                            delayBetweenStepsMs = 340L,
+                            descriptionAr = "جمع الزوج المعروف #${posA + 1} و #${posB + 1}",
+                            descriptionEn = "Collect known pair #${posA + 1} & #${posB + 1}"
+                        ),
+                        metadata = mapOf("type" to "KNOWN_PAIR", "posA" to posA, "posB" to posB)
+                    )
+                )
+            }
+        }
+
+        // Single-card taps for every uncollected face-down card (never selects collected cards)
+        for (slot in selectableFaceDown) {
+            val pt = slotCenterNormalized(slot.positionId, calibration)
+            val isMatchForRevealed = revealed.size == 1 &&
+                slot.symbolGroupId != null &&
+                slot.symbolGroupId == revealed[0].symbolGroupId
+
+            val moveType = when {
+                isMatchForRevealed -> "MATCH_REVEALED"
+                slot.status == CardSlotStatus.UNKNOWN_FACE_DOWN -> "EXPLORE_UNKNOWN"
+                else -> "KNOWN_SINGLE"
+            }
+
+            moves.add(
+                LegalMove(
+                    id = "tap_${slot.positionId}",
+                    labelAr = "فتح البطاقة #${slot.positionId + 1} (صف ${slot.row + 1}، عمود ${slot.col + 1})",
+                    labelEn = "Reveal card #${slot.positionId + 1} (R${slot.row + 1}, C${slot.col + 1})",
+                    action = TouchAction.Tap(
+                        target = pt,
+                        descriptionAr = "نقر البطاقة #${slot.positionId + 1}",
+                        descriptionEn = "Tap card #${slot.positionId + 1}"
+                    ),
+                    metadata = mapOf("type" to moveType, "pos" to slot.positionId)
+                )
+            )
+        }
+
+        return moves
+    }
+
+    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>): List<ScoredMove> {
+        val urgent = (state.remainingTimeSeconds ?: turnLimitSeconds) <= safetyMarginSeconds
+        val scored = legalMoves.map { move ->
+            when (move.metadata["type"]) {
+                "MATCH_REVEALED" -> ScoredMove(
+                    move = move,
+                    score = 1000.0,
+                    reasoningAr = "تطابق مؤكد مع البطاقة المكشوفة حالياً — جمع فوري للزوج",
+                    reasoningEn = "Guaranteed match with currently revealed card"
+                )
+                "KNOWN_PAIR" -> ScoredMove(
+                    move = move,
+                    score = 950.0,
+                    reasoningAr = "زوج محفوظ في الذاكرة — مضمون النجاح ويمنح محاولة إضافية",
+                    reasoningEn = "Known pair in memory — guarantees score and extra turn"
+                )
+                "EXPLORE_UNKNOWN" -> {
+                    val pos = (move.metadata["pos"] as? Int) ?: 0
+                    // Slight preference for central/unseen cards; if urgent, pick immediately
+                    val centerBias = 10.0 - abs((pos % COLUMNS) - 2) - abs((pos / COLUMNS) - 2.5)
+                    ScoredMove(
+                        move = move,
+                        score = (if (urgent) 650.0 else 500.0) + centerBias,
+                        reasoningAr = if (urgent) {
+                            "استكشاف سريع لبطاقة مجهولة قبل انتهاء مهلة 15 ثانية"
+                        } else {
+                            "استكشاف بطاقة مجهولة لتوسيع الذاكرة البصرية"
+                        },
+                        reasoningEn = if (urgent) {
+                            "Urgent exploration before 15s timer expires"
+                        } else {
+                            "Explore unseen card to maximize board knowledge"
+                        }
+                    )
+                }
+                else -> ScoredMove(
+                    move = move,
+                    score = 100.0,
+                    reasoningAr = "بطاقة سبق كشفها دون زوج معروف حالياً",
+                    reasoningEn = "Previously seen card without a known partner yet"
+                )
+            }
+        }.sortedByDescending { it.score }
+
+        // Update highlighted targets for visual debug mode
+        val top = scored.firstOrNull()?.move
+        lastHighlightedTargets = when (top?.metadata?.get("type")) {
+            "KNOWN_PAIR" -> listOfNotNull(top.metadata["posA"] as? Int, top.metadata["posB"] as? Int)
+            else -> listOfNotNull(top?.metadata?.get("pos") as? Int)
+        }
+
+        return scored
+    }
+
+    override fun verifyResult(
+        previousState: GameState,
+        executedMove: ScoredMove,
+        newState: GameState
+    ): ActionVerificationResult {
+        val prevScore = previousState.playerScore ?: 0
+        val newScore = newState.playerScore ?: 0
+        if (newScore > prevScore) {
+            return ActionVerificationResult(
+                verified = true,
+                messageAr = "تم تأكيد تطابق الزوج! النتيجة: $newScore",
+                messageEn = "Pair match verified! Score: $newScore",
+                stateChanged = true
+            )
+        }
+        val prevRevealed = (previousState.extras[EXTRA_REVEALED_IDS] as? List<*>) ?: emptyList<Int>()
+        val newRevealed = (newState.extras[EXTRA_REVEALED_IDS] as? List<*>) ?: emptyList<Int>()
+        val changed = prevRevealed != newRevealed || previousState.summaryEn != newState.summaryEn
+        return ActionVerificationResult(
+            verified = changed,
+            messageAr = if (changed) "تم تنفيذ الحركة وتحديث حالة اللوحة" else "بانتظار استجابة اللوحة",
+            messageEn = if (changed) "Move reflected on board" else "Waiting for board response",
+            stateChanged = changed
+        )
+    }
+
+    private fun matchOrRegisterSymbol(signature: VisualSignature): Int {
+        var bestGroup: Int? = null
+        var bestSim = 0f
+        for ((groupId, proto) in symbolPrototypes) {
+            val sim = vision.computeSimilarity(signature, proto)
+            if (sim > bestSim) {
+                bestSim = sim
+                bestGroup = groupId
+            }
+        }
+        return if (bestGroup != null && bestSim >= similarityThreshold) {
+            bestGroup
+        } else {
+            val id = nextSymbolGroupId++
+            symbolPrototypes[id] = signature
+            id
+        }
+    }
+
+    private fun findConsensusCardBack(signatures: List<VisualSignature>): VisualSignature {
+        var bestIdx = 0
+        var bestNeighbors = -1
+        for (i in signatures.indices) {
+            var neighbors = 0
+            for (j in signatures.indices) {
+                if (i != j && vision.computeSimilarity(signatures[i], signatures[j]) >= 0.85f) {
+                    neighbors++
+                }
+            }
+            if (neighbors > bestNeighbors) {
+                bestNeighbors = neighbors
+                bestIdx = i
+            }
+        }
+        return signatures[bestIdx]
+    }
+
+    private fun slotCenterNormalized(positionId: Int, calibration: CalibrationProfile): NormalizedPoint {
+        val row = positionId / COLUMNS
+        val col = positionId % COLUMNS
+        val cellW = calibration.boardRegion.width / COLUMNS
+        val cellH = calibration.boardRegion.height / ROWS
+        return NormalizedPoint(
+            x = calibration.boardRegion.left + (col + 0.5f) * cellW,
+            y = calibration.boardRegion.top + (row + 0.5f) * cellH
+        )
+    }
+
+    companion object {
+        const val COLUMNS = 5
+        const val ROWS = 6
+        const val TOTAL_CARDS = 30
+        const val TOTAL_PAIRS = 15
+        const val WINNING_PAIRS = 8
+        const val MAX_CONSECUTIVE_TIMEOUTS = 3
+        const val EXTRA_DEBUG_STATE = "memory_debug_state"
+        const val EXTRA_REVEALED_IDS = "memory_revealed_ids"
+        const val EXTRA_KNOWN_PAIRS = "memory_known_pairs"
+    }
+}

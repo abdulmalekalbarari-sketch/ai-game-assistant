@@ -1,0 +1,3 @@
+-keep class com.aigameassistant.telegram.domain.model.** { *; }
+-keep class com.aigameassistant.telegram.data.local.** { *; }
+-dontwarn org.opencv.**

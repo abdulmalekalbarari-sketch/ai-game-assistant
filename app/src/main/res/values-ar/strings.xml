@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">مساعد ألعاب الذكاء الاصطناعي</string>
+    <string name="accessibility_service_label">أتمتة اللمس - مساعد الألعاب الذكي</string>
+    <string name="accessibility_service_description">ينفّذ النقرات والإيماءات المصرح بها من المستخدم على لوحة اللعبة المرئية عند تفعيل الوضع المساعد أو التلقائي. لا يقرأ محادثات تيليجرام ولا يجمع أي بيانات شخصية.</string>
+    <string name="notification_channel_capture">التقاط شاشة مساعد الألعاب</string>
+    <string name="notification_capture_title">مساعد الألعاب الذكي يراقب اللعبة</string>
+    <string name="notification_capture_text">اضغط إيقاف لإنهاء التقاط الشاشة فوراً.</string>
+    <string name="action_stop">إيقاف</string>
+</resources>

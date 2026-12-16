@@ -1,0 +1,3 @@
+# Copy to local.properties and update sdk.dir for your machine.
+# Never commit local.properties or API keys to version control.
+sdk.dir=/Users/YOUR_USER/Library/Android/sdk
