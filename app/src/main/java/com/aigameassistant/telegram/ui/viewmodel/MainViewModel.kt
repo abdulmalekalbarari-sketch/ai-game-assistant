@@ -313,7 +313,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             container.settingsRepository.updateSettings { current ->
                 val next = current.cloudGameIds.toMutableSet()
-                if (next.contains(gameId.id)) next.remove(gameId.id) else next.add(gameId.id)
+                if (next.contains(gameId.name)) next.remove(gameId.name) else next.add(gameId.name)
                 current.copy(cloudGameIds = next)
             }
         }
@@ -322,8 +322,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun runCloudMoveForFrame(frame: FrameData) {
         val state = _uiState.value
         val plugin = container.pluginManager.getPlugin(state.selectedGameId)
-        val nameAr = plugin?.nameAr ?: state.selectedGameId.id
-        val nameEn = plugin?.nameEn ?: state.selectedGameId.id
+        val nameAr = plugin?.nameAr ?: state.selectedGameId.name
+        val nameEn = plugin?.nameEn ?: state.selectedGameId.name
 
         ScreenCaptureManager.updateFloatingStatus("🤖 جاري تحليل $nameAr عبر Gemini...")
         val decision = container.cloudAIRepository.analyzeGameScreenshot(

@@ -280,24 +280,24 @@ data class AppSettings(
     val cloudApiKey: String = "",
     val cloudGameIds: Set<String> = DEFAULT_CLOUD_GAME_IDS
 ) {
-    fun usesCloudFor(gameId: GameId): Boolean = cloudGameIds.contains(gameId.id)
+    fun usesCloudFor(gameId: GameId): Boolean = cloudGameIds.contains(gameId.name)
 
     companion object {
         val DEFAULT_CLOUD_GAME_IDS: Set<String> = setOf(
-            GameId.CHESS.id,
-            GameId.CONNECT_FOUR.id,
-            GameId.SQUARE.id,
-            GameId.UNO.id,
-            GameId.BALOOT.id,
-            GameId.JACKAROO.id,
-            GameId.LUDO.id,
-            GameId.CHIPS.id,
-            GameId.BILLIARDS.id,
-            GameId.ARCHERY.id,
-            GameId.SOCCER.id,
-            GameId.SNOWBALL.id,
-            GameId.SIMILARITY.id,
-            GameId.NUMBERS.id
+            GameId.CHESS.name,
+            GameId.CONNECT_FOUR.name,
+            GameId.SQUARE.name,
+            GameId.UNO.name,
+            GameId.BALOOT.name,
+            GameId.JACKAROO.name,
+            GameId.LUDO.name,
+            GameId.CHIPS.name,
+            GameId.BILLIARDS.name,
+            GameId.ARCHERY.name,
+            GameId.SOCCER.name,
+            GameId.SNOWBALL.name,
+            GameId.SIMILARITY.name,
+            GameId.NUMBERS.name
         )
     }
 }
