@@ -79,7 +79,7 @@ class MemoryGameEngine(
 
     override val defaultCalibration: CalibrationProfile = CalibrationProfile(
         gameId = GameId.MEMORY,
-        boardRegion = NormalizedRect(0.04f, 0.20f, 0.96f, 0.82f),
+        boardRegion = NormalizedRect(0.080f, 0.190f, 0.918f, 0.835f),
         timerRegion = NormalizedRect(0.35f, 0.12f, 0.65f, 0.18f),
         scoreRegion = NormalizedRect(0.05f, 0.06f, 0.95f, 0.12f),
         gridColumns = COLUMNS,
@@ -236,9 +236,30 @@ class MemoryGameEngine(
 
         val cellSignatures = cells.map { cell -> vision.extractSignature(frame.crop(cell)) }
 
-        // Step 1: Dynamically learn card-back reference from consensus of face-down cards
-        if (cardBackReference == null && cellSignatures.size == TOTAL_CARDS) {
-            cardBackReference = findConsensusCardBack(cellSignatures)
+        // Step 1: Wait until the real 30-card board is visible before locking card-back reference (and auto-reset on new match)
+        if (cellSignatures.size == TOTAL_CARDS) {
+            val texturedCount = cellSignatures.count { it.luminanceStdDev >= 15f }
+            val candidateBack = findConsensusCardBack(cellSignatures)
+            val matchingBackCount = cellSignatures.count { vision.computeSimilarity(it, candidateBack) >= 0.84f }
+            val collectedNow = slots.count { it.status == CardSlotStatus.COLLECTED }
+
+            if (cardBackReference == null) {
+                if (texturedCount >= 18 && matchingBackCount >= 16) {
+                    cardBackReference = candidateBack
+                } else {
+                    return GameState(
+                        gameId = id,
+                        timestampMs = frame.timestampMs,
+                        turnOwner = TurnOwner.UNKNOWN,
+                        summaryAr = "في انتظار ظهور لوحة لعبة ذاكرة في تيليجرام...",
+                        summaryEn = "Waiting for Memory board...",
+                        confidence = 0f
+                    )
+                }
+            } else if (collectedNow >= 26 && texturedCount >= 20 && matchingBackCount >= 18) {
+                resetState()
+                cardBackReference = candidateBack
+            }
         }
 
         val backRef = cardBackReference

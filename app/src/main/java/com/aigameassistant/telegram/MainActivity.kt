@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -51,6 +52,7 @@ import com.aigameassistant.telegram.ui.viewmodel.MainViewModel
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private var hasOverlayPermission by mutableStateOf(false)
 
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -60,8 +62,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        hasOverlayPermission = Settings.canDrawOverlays(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        hasOverlayPermission = Settings.canDrawOverlays(this)
+
         setContent {
             val uiState by viewModel.uiState.collectAsState()
             val layoutDirection = if (uiState.settings.language.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -70,9 +79,17 @@ class MainActivity : ComponentActivity() {
                 AIGameAssistantTheme(themeMode = uiState.settings.themeMode) {
                     MainAppShell(
                         viewModel = viewModel,
+                        hasOverlayPermission = hasOverlayPermission,
                         onLaunchMediaProjectionConsent = { launchMediaProjectionPrompt() },
                         onOpenAccessibilitySettings = {
                             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        },
+                        onOpenOverlaySettings = {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                            startActivity(intent)
                         }
                     )
                 }
@@ -89,8 +106,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MainAppShell(
     viewModel: MainViewModel,
+    hasOverlayPermission: Boolean,
     onLaunchMediaProjectionConsent: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenOverlaySettings: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val navController = rememberNavController()
@@ -101,13 +120,13 @@ private fun MainAppShell(
 
     if (showCaptureDisclosure) {
         PermissionDisclosureDialog(
-            title = if (isAr) "إذن التقاط الشاشة (MediaProjection)" else "Screen Capture Permission",
+            title = if (isAr) "إذن تصوير الشاشة" else "Screen Capture Permission",
             body = if (isAr) {
-                "يحتاج المساعد إلى إذن التقاط الشاشة لقراءة لوحة اللعبة المرئية فقط وتحليل البطاقات أو القطع محلياً على جهازك. يمكنك إيقاف الالتقاط فوراً في أي لحظة من الإشعار أو من التطبيق."
+                "يحتاج المساعد إلى إذن تصوير الشاشة لقراءة لوحة اللعبة المرئية فقط محلياً على جهازك، وسيظهر الاختصار العائم فوق تيليجرام للتحكم السريع."
             } else {
-                "The assistant needs screen capture permission solely to observe the visible game board locally on your device. You can stop capture immediately at any time."
+                "The assistant needs screen capture permission solely to observe the visible game board locally on your device."
             },
-            confirmText = if (isAr) "متابعة ومنح الإذن" else "Continue",
+            confirmText = if (isAr) "متابعة وتشغيل" else "Continue",
             cancelText = if (isAr) "إلغاء" else "Cancel",
             onConfirm = {
                 showCaptureDisclosure = false
@@ -119,11 +138,11 @@ private fun MainAppShell(
 
     if (showAccessibilityDisclosure) {
         PermissionDisclosureDialog(
-            title = if (isAr) "إذن خدمة إمكانية الوصول (Accessibility)" else "Accessibility Service Permission",
+            title = if (isAr) "إذن إمكانية الوصول (اللمس التلقائي)" else "Accessibility Service Permission",
             body = if (isAr) {
-                "تُستخدم خدمة إمكانية الوصول فقط لتنفيذ النقرات والإيماءات المصرح بها على لوحة اللعبة. لا يقرأ التطبيق محادثات تيليجرام ولا يجمع أي كلمات مرور أو بيانات شخصية."
+                "تُستخدم خدمة إمكانية الوصول فقط لتنفيذ النقرات المصرح بها على لوحة اللعبة ولا تقرأ محادثات تيليجرام."
             } else {
-                "Accessibility Service is used solely to perform authorized taps and gestures on the game board. The app never reads Telegram messages or collects credentials."
+                "Accessibility Service is used solely to perform authorized taps on the game board."
             },
             confirmText = if (isAr) "فتح إعدادات إمكانية الوصول" else "Open Settings",
             cancelText = if (isAr) "لاحقاً" else "Later",
@@ -170,10 +189,18 @@ private fun MainAppShell(
                 composable(AppRoute.DASHBOARD.route) {
                     DashboardScreen(
                         uiState = uiState,
-                        onQuickStart = { navController.navigate(AppRoute.CONTROL.route) },
+                        hasOverlayPermission = hasOverlayPermission,
                         onOpenLibrary = { navController.navigate(AppRoute.LIBRARY.route) },
+                        onOpenControl = { navController.navigate(AppRoute.CONTROL.route) },
                         onOpenCalibration = { navController.navigate(AppRoute.CALIBRATION.route) },
-                        onOpenDiscovery = { navController.navigate(AppRoute.DISCOVERY.route) }
+                        onOpenSettings = { navController.navigate(AppRoute.SETTINGS.route) },
+                        onOpenAccessibilitySettings = { onOpenAccessibilitySettings() },
+                        onOpenOverlaySettings = { onOpenOverlaySettings() },
+                        onRequestStartCapture = { showCaptureDisclosure = true },
+                        onStopCapture = { viewModel.stopAssistantImmediately() },
+                        onSelectMode = { viewModel.setOperatingMode(it) },
+                        onSpeedChange = { viewModel.updateProcessingInterval(it) },
+                        onToggleTheme = { viewModel.updateTheme(it) }
                     )
                 }
                 composable(AppRoute.LIBRARY.route) {
@@ -181,7 +208,10 @@ private fun MainAppShell(
                         uiState = uiState,
                         onSelectAndOpen = { gameId ->
                             viewModel.selectGame(gameId)
-                            navController.navigate(AppRoute.CONTROL.route)
+                            navController.navigate(AppRoute.DASHBOARD.route) {
+                                launchSingleTop = true
+                                popUpTo(AppRoute.DASHBOARD.route)
+                            }
                         },
                         onOpenDiscovery = { navController.navigate(AppRoute.DISCOVERY.route) }
                     )

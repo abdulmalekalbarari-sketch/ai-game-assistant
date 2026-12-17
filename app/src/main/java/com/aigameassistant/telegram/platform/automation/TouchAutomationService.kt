@@ -70,6 +70,7 @@ class TouchAutomationService : AccessibilityService() {
 
         return when (action) {
             is TouchAction.Tap -> dispatchTap(action.target, action.holdDurationMs)
+            is TouchAction.MultiTap -> dispatchMultiTap(action.targets, action.holdDurationMs, action.staggerMs)
             is TouchAction.LongPress -> dispatchTap(action.target, action.durationMs)
             is TouchAction.Swipe -> dispatchSwipe(action.start, action.end, action.durationMs)
             is TouchAction.Wait -> {
@@ -83,7 +84,7 @@ class TouchAutomationService : AccessibilityService() {
                     }
                     val res = executeAction(step, 0L)
                     if (!res.completed) return res
-                    if (index < action.steps.lastIndex) {
+                    if (index < action.steps.lastIndex && action.delayBetweenStepsMs > 0L) {
                         delay(action.delayBetweenStepsMs)
                     }
                 }
@@ -96,8 +97,27 @@ class TouchAutomationService : AccessibilityService() {
         val (w, h) = getCurrentScreenDimensions()
         val (px, py) = point.toPixel(w, h)
         val path = Path().apply { moveTo(px, py) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(25L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(12L))
         return dispatchAndAwait(GestureDescription.Builder().addStroke(stroke).build())
+    }
+
+    private suspend fun dispatchMultiTap(
+        points: List<NormalizedPoint>,
+        durationMs: Long,
+        staggerMs: Long
+    ): TouchExecutionResult {
+        if (points.isEmpty()) return TouchExecutionResult(completed = true, message = "Empty multi-tap")
+        val (w, h) = getCurrentScreenDimensions()
+        val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtMost(8)
+        val safeDuration = durationMs.coerceAtLeast(10L)
+        val builder = GestureDescription.Builder()
+        points.take(maxStrokes).forEachIndexed { idx, pt ->
+            val (px, py) = pt.toPixel(w, h)
+            val path = Path().apply { moveTo(px, py) }
+            val startTime = (idx * staggerMs).coerceAtLeast(0L)
+            builder.addStroke(GestureDescription.StrokeDescription(path, startTime, safeDuration))
+        }
+        return dispatchAndAwait(builder.build())
     }
 
     private suspend fun dispatchSwipe(

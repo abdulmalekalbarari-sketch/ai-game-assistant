@@ -175,6 +175,14 @@ sealed class TouchAction {
         override val descriptionEn: String
     ) : TouchAction()
 
+    data class MultiTap(
+        val targets: List<NormalizedPoint>,
+        val holdDurationMs: Long = 12L,
+        val staggerMs: Long = 0L,
+        override val descriptionAr: String,
+        override val descriptionEn: String
+    ) : TouchAction()
+
     data class Wait(
         val durationMs: Long,
         override val descriptionAr: String = "انتظار",

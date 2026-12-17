@@ -26,6 +26,7 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.aigameassistant.telegram.MainActivity
 import com.aigameassistant.telegram.R
+import com.aigameassistant.telegram.platform.overlay.FloatingControlService
 import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.FrameData
 
@@ -71,12 +72,13 @@ class ScreenCaptureService : Service() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
-                captureIntervalMs = intent.getLongExtra(EXTRA_INTERVAL_MS, 450L).coerceAtLeast(120L)
+                captureIntervalMs = intent.getLongExtra(EXTRA_INTERVAL_MS, 450L).coerceAtLeast(50L)
                 scaleFactor = intent.getFloatExtra(EXTRA_SCALE_FACTOR, 0.50f).coerceIn(0.25f, 1.0f)
 
                 if (resultCode == Activity.RESULT_OK && resultData != null) {
                     startForegroundWithNotification()
                     startProjection(resultCode, resultData)
+                    FloatingControlService.show(this, "مساعد الألعاب")
                 } else {
                     ScreenCaptureManager.updateStatus {
                         it.copy(isCapturing = false, lastError = "MediaProjection consent not granted")
@@ -248,6 +250,7 @@ class ScreenCaptureService : Service() {
         captureThread = null
         captureHandler = null
         ScreenCaptureManager.updateStatus { it.copy(isCapturing = false, isPaused = false) }
+        FloatingControlService.hide(this)
     }
 
     private fun ensureNotificationChannel() {

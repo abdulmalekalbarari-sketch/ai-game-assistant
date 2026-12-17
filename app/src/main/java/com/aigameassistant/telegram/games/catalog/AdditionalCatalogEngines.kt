@@ -102,63 +102,398 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
 }
 
 /** كورة ثلج (Snowball) — Reverse-drag slingshot aimed at opponent's head */
-class SnowballGameEngine : GamePlugin {
+class SnowballGameEngine(private val vision: ComputerVisionEngine = ComputerVisionEngine()) : GamePlugin {
     override val id = GameId.SNOWBALL
     override val nameAr = "كورة ثلج"
     override val nameEn = "Snowball"
-    override val shortDescriptionAr = "سحب عكسي كالمقلاع من دائرة التحكم للتصويب على رأس الخصم (15 ثانية)"
-    override val shortDescriptionEn = "Reverse-drag slingshot headshot trajectory (15s turn)"
-    override val status = EngineStatus.EXPERIMENTAL
-    override val defaultCalibration = CalibrationProfile(GameId.SNOWBALL, NormalizedRect(0.05f, 0.20f, 0.95f, 0.78f), 1, 1)
-    override fun resetState() {}
-    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile) =
-        GameState(id, frame.timestampMs, TurnOwner.PLAYER, remainingTimeSeconds = 15f, summaryAr = "كورة ثلج — جاهز لسحب المقلاع نحو رأس الخصم", summaryEn = "Snowball ready for headshot throw", confidence = 0.75f)
-    override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile) = listOf(
-        LegalMove("snow_headshot", "رمية مقوسة نحو رأس الخصم", "Arc headshot throw", TouchAction.Swipe(NormalizedPoint(0.50f, 0.82f), NormalizedPoint(0.32f, 0.91f), 280L, "رمي كرة الثلج", "Throw snowball"))
-    )
-    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) = legalMoves.map { ScoredMove(it, 100.0, "زاوية مثالية لإصابة الرأس لضرر مضاعف", "Optimal headshot arc") }
-    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState) = ActionVerificationResult(true, "تم رمي كرة الثلج", "Snowball thrown", true)
+    override val shortDescriptionAr = "رمي كرات الثلج بدائرة السحب العكسي — مضبوط على إحداثيات النوت 9 واكتشاف دورك"
+    override val shortDescriptionEn = "Reverse-drag snowball arc calibrated for Note 9 joystick & turn banner"
+    override val status = EngineStatus.IMPLEMENTED
+    // Exact Note 9 joystick center measured at (0.500f, 0.814f)
+    override val defaultCalibration = CalibrationProfile(GameId.SNOWBALL, NormalizedRect(0.28f, 0.70f, 0.72f, 0.93f), 1, 1)
+
+    private var isMyTurn = false
+    private var joystickCenter = NormalizedPoint(0.500f, 0.814f)
+
+    override fun resetState() {
+        isMyTurn = false
+        joystickCenter = NormalizedPoint(0.500f, 0.814f)
+    }
+
+    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        // Detect bright yellow "دورك" pill at top center (x: 0.36..0.64, y: 0.16..0.22)
+        val yellowBannerRatio = measureColorRatio(frame, NormalizedRect(0.38f, 0.165f, 0.62f, 0.215f)) { r, g, b ->
+            r > 210 && g > 175 && b < 110
+        }
+        // Detect red center dot of bottom slingshot joystick
+        val redDotCenter = findColorCentroid(frame, NormalizedRect(0.42f, 0.76f, 0.58f, 0.87f)) { r, g, b ->
+            r > 175 && g < 85 && b < 85
+        }
+        if (redDotCenter != null) {
+            joystickCenter = redDotCenter
+        }
+        isMyTurn = yellowBannerRatio > 0.18f && redDotCenter != null
+
+        return GameState(
+            gameId = id,
+            timestampMs = frame.timestampMs,
+            turnOwner = if (isMyTurn) TurnOwner.PLAYER else TurnOwner.UNKNOWN,
+            summaryAr = if (isMyTurn) "دورك الآن — جاري سحب دائرة الثلج بزاوية قوس مثالية!" else "في انتظار دورك في لعبة كورة ثلج...",
+            summaryEn = if (isMyTurn) "Your turn — launching calibrated snowball arc!" else "Waiting for your turn...",
+            confidence = if (isMyTurn) 0.90f else 0.2f
+        )
+    }
+
+    override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile): List<LegalMove> {
+        if (!isMyTurn) return emptyList()
+        // Pull down-left from joystick center (0.500, 0.814) to launch parabolic arc up-right toward opponent
+        val start = joystickCenter
+        val pullEnd = NormalizedPoint(
+            (start.x - 0.148f).coerceIn(0.25f, 0.45f),
+            (start.y + 0.082f).coerceIn(0.84f, 0.94f)
+        )
+        return listOf(
+            LegalMove(
+                id = "snow_calibrated_arc",
+                labelAr = "رمية مقوسة مضبوطة نحو الخصم",
+                labelEn = "Calibrated arc snowball throw",
+                action = TouchAction.Swipe(start, pullEnd, 260L, "رمي كرة الثلج", "Throw snowball")
+            )
+        )
+    }
+
+    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) =
+        legalMoves.map { ScoredMove(it, 92.0, "زاوية قوس 43° مضبوطة على دائرة النوت 9", "Calibrated 43-deg arc") }
+
+    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState) =
+        ActionVerificationResult(true, "تم رمي كرة الثلج", "Snowball thrown", true)
 }
 
-/** رماية (Archery) — 5 arrows, hold-drag aim with wind compensation */
-class ArcheryGameEngine : GamePlugin {
+class ArcheryGameEngine(private val vision: ComputerVisionEngine = ComputerVisionEngine()) : GamePlugin {
     override val id = GameId.ARCHERY
     override val nameAr = "رماية"
     override val nameEn = "Archery"
-    override val shortDescriptionAr = "5 أسهم بالدور مع تصويب السحب وتعويض الهواء والمرجحة (15 ثانية)"
-    override val shortDescriptionEn = "5-arrow hold-and-release aim with wind compensation"
-    override val status = EngineStatus.EXPERIMENTAL
-    override val defaultCalibration = CalibrationProfile(GameId.ARCHERY, NormalizedRect(0.15f, 0.18f, 0.85f, 0.72f), 1, 1)
-    override fun resetState() {}
-    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile) =
-        GameState(id, frame.timestampMs, TurnOwner.PLAYER, remainingTimeSeconds = 15f, summaryAr = "رماية — التنشين على مركز الهدف (10 نقاط)", summaryEn = "Archery — aiming for bullseye", confidence = 0.75f)
-    override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile) = listOf(
-        LegalMove("archery_shoot", "تنشين وإطلاق السهم نحو المركز", "Aim & release bullseye", TouchAction.Swipe(NormalizedPoint(0.50f, 0.65f), NormalizedPoint(0.50f, 0.48f), 320L, "إطلاق السهم", "Release arrow"))
-    )
-    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) = legalMoves.map { ScoredMove(it, 100.0, "إطلاق قبل امتلاء دائرة الاهتزاز", "Release before sway ring fills") }
-    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState) = ActionVerificationResult(true, "تم إطلاق السهم", "Arrow released", true)
+    override val shortDescriptionAr = "اكتشاف مركز الهدف الأصفر + تعويض اتجاه الهواء + اكتشاف دورك تلقائياً"
+    override val shortDescriptionEn = "Yellow bullseye tracking + wind bias compensation + turn detection"
+    override val status = EngineStatus.IMPLEMENTED
+    // Exact Note 9 bullseye measured at (0.499f, 0.470f)
+    override val defaultCalibration = CalibrationProfile(GameId.ARCHERY, NormalizedRect(0.35f, 0.40f, 0.65f, 0.55f), 1, 1)
+
+    private var isMyTurn = false
+    private var aimPoint = NormalizedPoint(0.499f, 0.470f)
+
+    override fun resetState() {
+        isMyTurn = false
+        aimPoint = NormalizedPoint(0.499f, 0.470f)
+    }
+
+    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        // Detect bright yellow "دورك" pill at top center
+        val yellowBannerRatio = measureColorRatio(frame, NormalizedRect(0.38f, 0.17f, 0.62f, 0.225f)) { r, g, b ->
+            r > 210 && g > 175 && b < 110
+        }
+        // Locate exact yellow bullseye center inside target board
+        val bullseye = findColorCentroid(frame, calibration.boardRegion) { r, g, b ->
+            r > 210 && g > 170 && b < 105
+        }
+        isMyTurn = yellowBannerRatio > 0.18f && bullseye != null
+
+        if (bullseye != null) {
+            // Subtle wind bias estimation from wind arrow circle (x: 0.51..0.59, y: 0.335..0.385)
+            val windArrowCenter = findColorCentroid(frame, NormalizedRect(0.515f, 0.338f, 0.585f, 0.382f)) { r, g, b ->
+                r > 215 && g > 215 && b > 215
+            }
+            val dxWind = if (windArrowCenter != null) ((0.550f - windArrowCenter.x) * 0.45f).coerceIn(-0.025f, 0.025f) else 0f
+            val dyWind = if (windArrowCenter != null) ((0.360f - windArrowCenter.y) * 0.45f).coerceIn(-0.020f, 0.020f) else 0f
+            aimPoint = NormalizedPoint(
+                (bullseye.x + dxWind).coerceIn(0.38f, 0.62f),
+                (bullseye.y + dyWind).coerceIn(0.41f, 0.53f)
+            )
+        }
+
+        return GameState(
+            gameId = id,
+            timestampMs = frame.timestampMs,
+            turnOwner = if (isMyTurn) TurnOwner.PLAYER else TurnOwner.UNKNOWN,
+            summaryAr = if (isMyTurn) "دورك الآن — تم قفل مركز الهدف الأصفر بدقة!" else "في انتظار دورك في لعبة الرماية...",
+            summaryEn = if (isMyTurn) "Your turn — bullseye locked!" else "Waiting for your turn...",
+            confidence = if (isMyTurn) 0.88f else 0.2f
+        )
+    }
+
+    override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile): List<LegalMove> {
+        if (!isMyTurn) return emptyList()
+        // Hold and drag smoothly from lower center onto compensated bullseye, then release
+        val start = NormalizedPoint(0.50f, 0.68f)
+        return listOf(
+            LegalMove(
+                id = "archery_bullseye_shot",
+                labelAr = "تنشين وإطلاق السهم نحو المركز الأصفر",
+                labelEn = "Aim & release at bullseye",
+                action = TouchAction.Swipe(start, aimPoint, 360L, "إطلاق السهم", "Release arrow")
+            )
+        )
+    }
+
+    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) =
+        legalMoves.map { ScoredMove(it, 90.0, "قفل بصري على مركز الهدف وتعويض الهواء", "Visual bullseye lock") }
+
+    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState) =
+        ActionVerificationResult(true, "تم إطلاق السهم", "Arrow released", true)
 }
 
-/** كورة (Soccer / Finger Football) — 5 discs slingshot to 3 goals */
-class SoccerGameEngine : GamePlugin {
+class SoccerGameEngine(private val vision: ComputerVisionEngine = ComputerVisionEngine()) : GamePlugin {
     override val id = GameId.SOCCER
     override val nameAr = "كورة"
-    override val nameEn = "Soccer"
-    override val shortDescriptionAr = "5 أقراص (منها حارس) — سحب عكسي لتسديد الكرة نحو المرمى حتى 3 أهداف"
-    override val shortDescriptionEn = "5-disc finger football slingshot solver to 3 goals"
-    override val status = EngineStatus.EXPERIMENTAL
-    override val defaultCalibration = CalibrationProfile(GameId.SOCCER, NormalizedRect(0.05f, 0.20f, 0.95f, 0.76f), 1, 1)
-    override fun resetState() {}
-    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile) =
-        GameState(id, frame.timestampMs, TurnOwner.PLAYER, remainingTimeSeconds = 20f, summaryAr = "كورة — جاهز لتسديد القرص نحو الكرة والمرمى", summaryEn = "Soccer ready for shot", confidence = 0.74f)
-    override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile) = listOf(
-        LegalMove("soccer_shot", "تسديد نحو مرمى الخصم", "Shoot toward goal", TouchAction.Swipe(NormalizedPoint(0.35f, 0.50f), NormalizedPoint(0.22f, 0.50f), 240L, "شوطة كورة", "Soccer shot"))
-    )
-    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) = legalMoves.map { ScoredMove(it, 100.0, "مسار مباشر نحو المرمى", "Direct goal trajectory") }
-    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState) = ActionVerificationResult(true, "تم تنفيذ التسديدة", "Shot executed", true)
+    override val nameEn = "Soccer Discs"
+    override val shortDescriptionAr = "كشف الكرة وأقراصك الزرقاء وحساب خط التسديد العكسي المباشر نحو المرمى العلوي"
+    override val shortDescriptionEn = "Live ball & blue disc detection with reverse-slingshot goal geometry"
+    override val status = EngineStatus.IMPLEMENTED
+    // Exact Note 9 green pitch bounds measured from live gameplay screenshot
+    override val defaultCalibration = CalibrationProfile(GameId.SOCCER, NormalizedRect(0.056f, 0.187f, 0.943f, 0.869f), 1, 1)
+
+    private var plannedSwipe: Pair<NormalizedPoint, NormalizedPoint>? = null
+    private var previousFrame: FrameData? = null
+
+    override fun resetState() {
+        plannedSwipe = null
+        previousFrame = null
+    }
+
+    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        val prev = previousFrame
+        val motion = if (prev != null) vision.computeFrameDifference(prev, frame) else 0f
+        previousFrame = frame
+
+        val pitch = calibration.boardRegion
+        val greenRatio = measureColorRatio(frame, pitch) { r, g, b ->
+            (g - r) > 18 && (g - b) > 18 && g > 80
+        }
+        if (greenRatio < 0.35f || motion > 0.028f) {
+            plannedSwipe = null
+            return GameState(
+                gameId = id,
+                timestampMs = frame.timestampMs,
+                turnOwner = TurnOwner.UNKNOWN,
+                summaryAr = if (greenRatio < 0.35f) "في انتظار ظهور ملعب الكورة في تيليجرام..." else "الأقراص تتحرك — في انتظار الاستقرار...",
+                summaryEn = if (greenRatio < 0.35f) "Waiting for Soccer pitch..." else "Discs moving...",
+                confidence = 0.2f
+            )
+        }
+
+        // Detect soccer ball (bright white/black low-saturation cluster inside pitch)
+        val ball = findBallOnPitch(frame, pitch) ?: NormalizedPoint(0.50f, 0.52f)
+        // Detect your blue discs (B > R + 35 && B > G + 15)
+        val blueDiscs = findBlueDiscs(frame, pitch)
+        val goal = NormalizedPoint(0.500f, pitch.top + 0.005f)
+
+        // Ghost impact point right behind the ball on the line from top goal through ball
+        val gx = goal.x - ball.x
+        val gy = goal.y - ball.y
+        val gDist = kotlin.math.hypot(gx.toDouble(), gy.toDouble()).toFloat().coerceAtLeast(0.01f)
+        val ux = gx / gDist
+        val uy = gy / gDist
+        val impact = NormalizedPoint(
+            (ball.x - ux * 0.042f).coerceIn(pitch.left + 0.03f, pitch.right - 0.03f),
+            (ball.y - uy * 0.042f).coerceIn(pitch.top + 0.03f, pitch.bottom - 0.03f)
+        )
+
+        // Pick best blue disc behind/near the ball aligned toward the impact point
+        val bestDisc = blueDiscs.maxByOrNull { disc ->
+            val dx = impact.x - disc.x
+            val dy = impact.y - disc.y
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(0.01f)
+            val cosAlign = (dx / dist) * ux + (dy / dist) * uy
+            val behindBonus = if (disc.y > ball.y) 0.5f else -0.4f
+            cosAlign * 2.0f + behindBonus - dist * 1.1f
+        }
+
+        plannedSwipe = if (bestDisc != null) {
+            val dx = impact.x - bestDisc.x
+            val dy = impact.y - bestDisc.y
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(0.01f)
+            // Reverse slingshot: drag OPPOSITE to (impact - disc)
+            val pullLen = (0.14f + dist * 0.25f).coerceIn(0.14f, 0.24f)
+            val pullEnd = NormalizedPoint(
+                (bestDisc.x - (dx / dist) * pullLen).coerceIn(0.05f, 0.95f),
+                (bestDisc.y - (dy / dist) * pullLen).coerceIn(0.15f, 0.94f)
+            )
+            bestDisc to pullEnd
+        } else null
+
+        return GameState(
+            gameId = id,
+            timestampMs = frame.timestampMs,
+            turnOwner = if (plannedSwipe != null) TurnOwner.PLAYER else TurnOwner.UNKNOWN,
+            summaryAr = if (plannedSwipe != null) "تم رصد الكرة و${blueDiscs.size} أقراص زرقاء — تسديدة نحو المرمى جاهزة!" else "جاري رصد الأقراص الزرقاء...",
+            summaryEn = if (plannedSwipe != null) "Ball & ${blueDiscs.size} blue discs locked — goal shot ready!" else "Scanning discs...",
+            confidence = if (plannedSwipe != null) 0.86f else 0.3f
+        )
+    }
+
+    override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile): List<LegalMove> {
+        val (start, end) = plannedSwipe ?: return emptyList()
+        return listOf(
+            LegalMove(
+                id = "soccer_calibrated_shot",
+                labelAr = "تسديدة عكسية محسوبة نحو مرمى الخصم",
+                labelEn = "Calibrated reverse-drag goal shot",
+                action = TouchAction.Swipe(start, end, 240L, "شوطة كورة", "Soccer shot")
+            )
+        )
+    }
+
+    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) =
+        legalMoves.map { ScoredMove(it, 90.0, "أفضل قرص أزرق بزاوية تسديد مباشرة على المرمى", "Best aligned blue striker") }
+
+    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState) =
+        ActionVerificationResult(true, "تم تنفيذ التسديدة", "Shot executed", true)
+
+    private fun findBallOnPitch(frame: FrameData, pitch: NormalizedRect): NormalizedPoint? {
+        // Scan pitch interior for bright neutral white patch surrounded by darker/black soccer ball patches
+        var bestScore = 0
+        var bestPt: NormalizedPoint? = null
+        val cols = 28
+        val rows = 44
+        val cw = pitch.width / cols
+        val ch = pitch.height / rows
+        for (r in 2 until rows - 2) {
+            for (c in 2 until cols - 2) {
+                val nx = pitch.left + (c + 0.5f) * cw
+                val ny = pitch.top + (r + 0.5f) * ch
+                val px = frame.pixelAt((nx * frame.width).toInt().coerceIn(0, frame.width - 1), (ny * frame.height).toInt().coerceIn(0, frame.height - 1))
+                val red = (px shr 16) and 0xFF
+                val green = (px shr 8) and 0xFF
+                val blue = px and 0xFF
+                val isWhite = red > 200 && green > 200 && blue > 200
+                if (!isWhite) continue
+                // Check immediate 4 neighbors for dark pentagon pixels (distinguishes soccer ball from solid white pitch lines)
+                var darkNeighbors = 0
+                val offsets = arrayOf(-6 to 0, 6 to 0, 0 to -6, 0 to 6, -4 to -4, 4 to 4)
+                for ((ox, oy) in offsets) {
+                    val np = frame.pixelAt(
+                        ((nx * frame.width).toInt() + ox).coerceIn(0, frame.width - 1),
+                        ((ny * frame.height).toInt() + oy).coerceIn(0, frame.height - 1)
+                    )
+                    val nr = (np shr 16) and 0xFF
+                    val ng = (np shr 8) and 0xFF
+                    val nb = np and 0xFF
+                    if (nr < 75 && ng < 75 && nb < 75) darkNeighbors++
+                }
+                if (darkNeighbors > bestScore) {
+                    bestScore = darkNeighbors
+                    bestPt = NormalizedPoint(nx, ny)
+                }
+            }
+        }
+        return bestPt
+    }
+
+    private fun findBlueDiscs(frame: FrameData, pitch: NormalizedRect): List<NormalizedPoint> {
+        val cols = 26
+        val rows = 42
+        val cw = pitch.width / cols
+        val ch = pitch.height / rows
+        val mask = Array(rows) { BooleanArray(cols) }
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val nx = pitch.left + (c + 0.5f) * cw
+                val ny = pitch.top + (r + 0.5f) * ch
+                val px = frame.pixelAt((nx * frame.width).toInt().coerceIn(0, frame.width - 1), (ny * frame.height).toInt().coerceIn(0, frame.height - 1))
+                val red = (px shr 16) and 0xFF
+                val green = (px shr 8) and 0xFF
+                val blue = px and 0xFF
+                if (blue > 115 && (blue - red) > 45 && (blue - green) > 20) {
+                    mask[r][c] = true
+                }
+            }
+        }
+        val visited = Array(rows) { BooleanArray(cols) }
+        val discs = mutableListOf<NormalizedPoint>()
+        val dr = intArrayOf(-1, 1, 0, 0)
+        val dc = intArrayOf(0, 0, -1, 1)
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                if (!mask[r][c] || visited[r][c]) continue
+                val q = ArrayDeque<Pair<Int, Int>>()
+                q.add(r to c)
+                visited[r][c] = true
+                var cnt = 0; var sr = 0f; var sc = 0f
+                while (q.isNotEmpty()) {
+                    val (cr, cc) = q.removeFirst()
+                    cnt++; sr += cr; sc += cc
+                    for (k in 0..3) {
+                        val nr = cr + dr[k]; val nc = cc + dc[k]
+                        if (nr in 0 until rows && nc in 0 until cols && mask[nr][nc] && !visited[nr][nc]) {
+                            visited[nr][nc] = true
+                            q.add(nr to nc)
+                        }
+                    }
+                }
+                if (cnt >= 2) {
+                    discs.add(NormalizedPoint(pitch.left + (sc / cnt + 0.5f) * cw, pitch.top + (sr / cnt + 0.5f) * ch))
+                }
+            }
+        }
+        return discs
+    }
 }
 
-/** بلوت (Baloot) — Sun/Hokom 4-player partnership to 152 */
+private inline fun measureColorRatio(
+    frame: FrameData,
+    rect: NormalizedRect,
+    predicate: (r: Int, g: Int, b: Int) -> Boolean
+): Float {
+    val x0 = (rect.left * frame.width).toInt().coerceIn(0, frame.width - 1)
+    val x1 = (rect.right * frame.width).toInt().coerceIn(x0 + 1, frame.width)
+    val y0 = (rect.top * frame.height).toInt().coerceIn(0, frame.height - 1)
+    val y1 = (rect.bottom * frame.height).toInt().coerceIn(y0 + 1, frame.height)
+    val step = kotlin.math.max(3, (x1 - x0) / 22)
+    var hits = 0
+    var total = 0
+    var y = y0
+    while (y < y1) {
+        var x = x0
+        while (x < x1) {
+            val px = frame.pixelAt(x, y)
+            if (predicate((px shr 16) and 0xFF, (px shr 8) and 0xFF, px and 0xFF)) hits++
+            total++
+            x += step
+        }
+        y += step
+    }
+    return if (total > 0) hits.toFloat() / total else 0f
+}
+
+private inline fun findColorCentroid(
+    frame: FrameData,
+    rect: NormalizedRect,
+    predicate: (r: Int, g: Int, b: Int) -> Boolean
+): NormalizedPoint? {
+    val x0 = (rect.left * frame.width).toInt().coerceIn(0, frame.width - 1)
+    val x1 = (rect.right * frame.width).toInt().coerceIn(x0 + 1, frame.width)
+    val y0 = (rect.top * frame.height).toInt().coerceIn(0, frame.height - 1)
+    val y1 = (rect.bottom * frame.height).toInt().coerceIn(y0 + 1, frame.height)
+    val step = kotlin.math.max(2, (x1 - x0) / 30)
+    var sx = 0f; var sy = 0f; var cnt = 0
+    var y = y0
+    while (y < y1) {
+        var x = x0
+        while (x < x1) {
+            val px = frame.pixelAt(x, y)
+            if (predicate((px shr 16) and 0xFF, (px shr 8) and 0xFF, px and 0xFF)) {
+                sx += x
+                sy += y
+                cnt++
+            }
+            x += step
+        }
+        y += step
+    }
+    if (cnt < 3) return null
+    return NormalizedPoint((sx / cnt) / frame.width, (sy / cnt) / frame.height)
+}
+
 class BalootGameEngine : GamePlugin {
     override val id = GameId.BALOOT
     override val nameAr = "بلوت"

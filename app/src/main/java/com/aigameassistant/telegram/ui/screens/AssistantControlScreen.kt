@@ -15,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.aigameassistant.telegram.domain.model.AppLanguage
@@ -93,13 +94,15 @@ fun AssistantControlScreen(
                         text = if (isAr) OperatingMode.ASSISTED.labelAr else OperatingMode.ASSISTED.labelEn,
                         onClick = { onSelectMode(OperatingMode.ASSISTED) },
                         modifier = Modifier.weight(1f),
-                        containerColor = if (uiState.operatingMode == OperatingMode.ASSISTED) CyanGlow else tokens.cardSurfaceStrong
+                        containerColor = if (uiState.operatingMode == OperatingMode.ASSISTED) CyanGlow else tokens.cardSurfaceStrong,
+                        contentColor = if (uiState.operatingMode == OperatingMode.ASSISTED) Color.White else tokens.primaryText
                     )
                     GlassPrimaryButton(
                         text = if (isAr) OperatingMode.AUTOMATIC.labelAr else OperatingMode.AUTOMATIC.labelEn,
                         onClick = { onSelectMode(OperatingMode.AUTOMATIC) },
                         modifier = Modifier.weight(1f),
-                        containerColor = if (uiState.operatingMode == OperatingMode.AUTOMATIC) EmeraldOk else tokens.cardSurfaceStrong
+                        containerColor = if (uiState.operatingMode == OperatingMode.AUTOMATIC) EmeraldOk else tokens.cardSurfaceStrong,
+                        contentColor = if (uiState.operatingMode == OperatingMode.AUTOMATIC) Color.White else tokens.primaryText
                     )
                 }
             }

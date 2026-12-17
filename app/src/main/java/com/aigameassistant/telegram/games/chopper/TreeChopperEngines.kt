@@ -62,7 +62,7 @@ abstract class BaseTreeChopperEngine(
                 id = if (safeSideLeft) "chop_left" else "chop_right",
                 labelAr = if (safeSideLeft) "قطع من اليسار (آمن)" else "قطع من اليمين (آمن)",
                 labelEn = if (safeSideLeft) "Chop Left (safe)" else "Chop Right (safe)",
-                action = TouchAction.Tap(tapPt, holdDurationMs = 28L, descriptionAr = "قطع الشجرة", descriptionEn = "Chop tree")
+                action = TouchAction.Tap(tapPt, holdDurationMs = 14L, descriptionAr = "قطع الشجرة", descriptionEn = "Chop tree")
             )
         )
     }
