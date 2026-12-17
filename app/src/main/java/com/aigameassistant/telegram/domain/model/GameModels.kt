@@ -131,8 +131,11 @@ data class CalibrationProfile(
     constructor(gameId: GameId, boardRegion: NormalizedRect, gridColumns: Int, gridRows: Int) : this(
         gameId = gameId,
         boardRegion = boardRegion,
+        timerRegion = NormalizedRect(0.35f, 0.14f, 0.65f, 0.20f),
+        scoreRegion = NormalizedRect(0.05f, 0.08f, 0.95f, 0.14f),
         gridColumns = gridColumns,
-        gridRows = gridRows
+        gridRows = gridRows,
+        cellPaddingRatio = 0.12f
     )
 }
 
