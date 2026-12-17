@@ -365,10 +365,14 @@ class MemoryGameEngine(
             else -> "Scanned $TOTAL_CARDS cards — $collectedPairs/$TOTAL_PAIRS pairs collected"
         }
 
+        // Detect dark "اقلب كارتين" pill below row 6 (x: 0.39..0.61, y: 0.845..0.880) on Sawa Note 9
+        val myTurnPillPresent = detectYourTurnPill(frame)
+        val effectiveTurn = if (myTurnPillPresent) TurnOwner.PLAYER else TurnOwner.OPPONENT
+
         return GameState(
             gameId = GameId.MEMORY,
             timestampMs = frame.timestampMs,
-            turnOwner = currentTurn,
+            turnOwner = effectiveTurn,
             playerScore = playerPairs,
             opponentScore = opponentPairs,
             remainingTimeSeconds = remainingSec,
@@ -412,7 +416,7 @@ class MemoryGameEngine(
                                 TouchAction.Tap(ptA, descriptionAr = "فتح البطاقة #${posA + 1}", descriptionEn = "Tap card #${posA + 1}"),
                                 TouchAction.Tap(ptB, descriptionAr = "فتح البطاقة #${posB + 1}", descriptionEn = "Tap card #${posB + 1}")
                             ),
-                            delayBetweenStepsMs = 340L,
+                            delayBetweenStepsMs = 750L,
                             descriptionAr = "جمع الزوج المعروف #${posA + 1} و #${posB + 1}",
                             descriptionEn = "Collect known pair #${posA + 1} & #${posB + 1}"
                         ),
@@ -591,5 +595,30 @@ class MemoryGameEngine(
         const val EXTRA_DEBUG_STATE = "memory_debug_state"
         const val EXTRA_REVEALED_IDS = "memory_revealed_ids"
         const val EXTRA_KNOWN_PAIRS = "memory_known_pairs"
+    }
+
+    private fun detectYourTurnPill(frame: FrameData): Boolean {
+        val x0 = (0.39f * frame.width).toInt().coerceIn(0, frame.width - 1)
+        val x1 = (0.61f * frame.width).toInt().coerceIn(x0 + 1, frame.width)
+        val y0 = (0.845f * frame.height).toInt().coerceIn(0, frame.height - 1)
+        val y1 = (0.882f * frame.height).toInt().coerceIn(y0 + 1, frame.height)
+        var darkTeal = 0
+        var total = 0
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val px = frame.pixelAt(x, y)
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                // Dark teal/slate pill background around "اقلب كارتين"
+                if (r < 75 && g in 55..135 && b in 70..155) darkTeal++
+                total++
+                x += 3
+            }
+            y += 3
+        }
+        return total > 0 && (darkTeal.toFloat() / total) >= 0.30f
     }
 }

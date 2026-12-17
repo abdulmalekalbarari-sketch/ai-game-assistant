@@ -276,5 +276,28 @@ data class AppSettings(
     val cloudAiEnabled: Boolean = false,
     val cloudConsentGranted: Boolean = false,
     val debugOverlayEnabled: Boolean = true,
-    val memorySafetyMarginSec: Float = 2.5f
-)
+    val memorySafetyMarginSec: Float = 2.5f,
+    val cloudApiKey: String = "",
+    val cloudGameIds: Set<String> = DEFAULT_CLOUD_GAME_IDS
+) {
+    fun usesCloudFor(gameId: GameId): Boolean = cloudGameIds.contains(gameId.id)
+
+    companion object {
+        val DEFAULT_CLOUD_GAME_IDS: Set<String> = setOf(
+            GameId.CHESS.id,
+            GameId.CONNECT_FOUR.id,
+            GameId.SQUARE.id,
+            GameId.UNO.id,
+            GameId.BALOOT.id,
+            GameId.JACKAROO.id,
+            GameId.LUDO.id,
+            GameId.CHIPS.id,
+            GameId.BILLIARDS.id,
+            GameId.ARCHERY.id,
+            GameId.SOCCER.id,
+            GameId.SNOWBALL.id,
+            GameId.SIMILARITY.id,
+            GameId.NUMBERS.id
+        )
+    }
+}

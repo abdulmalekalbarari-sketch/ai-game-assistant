@@ -32,37 +32,40 @@ class SettingsRepository(private val context: Context) {
         val CLOUD_CONSENT_GRANTED = booleanPreferencesKey("cloud_consent_granted")
         val DEBUG_OVERLAY = booleanPreferencesKey("debug_overlay_enabled")
         val MEMORY_SAFETY_MARGIN = floatPreferencesKey("memory_safety_margin_sec")
+        val CLOUD_API_KEY = stringPreferencesKey("cloud_api_key")
+        val CLOUD_GAME_IDS = stringPreferencesKey("cloud_game_ids_csv")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
-        AppSettings(
+    private fun parseSettings(prefs: Preferences): AppSettings {
+        val rawCsv = prefs[Keys.CLOUD_GAME_IDS]
+        val parsedCloudIds = if (rawCsv == null) {
+            AppSettings.DEFAULT_CLOUD_GAME_IDS
+        } else if (rawCsv.isBlank()) {
+            emptySet()
+        } else {
+            rawCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        }
+        return AppSettings(
             language = prefs[Keys.LANGUAGE]?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() } ?: AppLanguage.ARABIC,
             themeMode = prefs[Keys.THEME]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() } ?: AppThemeMode.DARK_GLASS,
             captureQuality = prefs[Keys.CAPTURE_QUALITY]?.let { runCatching { CaptureQuality.valueOf(it) }.getOrNull() } ?: CaptureQuality.BALANCED,
             processingIntervalMs = prefs[Keys.PROCESSING_INTERVAL_MS] ?: 450L,
-            touchDelayMs = prefs[Keys.TOUCH_DELAY_MS] ?: 180L,
-            defaultMode = prefs[Keys.DEFAULT_MODE]?.let { runCatching { OperatingMode.valueOf(it) }.getOrNull() } ?: OperatingMode.ASSISTED,
-            cloudAiEnabled = prefs[Keys.CLOUD_AI_ENABLED] ?: false,
-            cloudConsentGranted = prefs[Keys.CLOUD_CONSENT_GRANTED] ?: false,
+            touchDelayMs = prefs[Keys.TOUCH_DELAY_MS] ?: 120L,
+            defaultMode = prefs[Keys.DEFAULT_MODE]?.let { runCatching { OperatingMode.valueOf(it) }.getOrNull() } ?: OperatingMode.AUTOMATIC,
+            cloudAiEnabled = prefs[Keys.CLOUD_AI_ENABLED] ?: true,
+            cloudConsentGranted = prefs[Keys.CLOUD_CONSENT_GRANTED] ?: true,
             debugOverlayEnabled = prefs[Keys.DEBUG_OVERLAY] ?: true,
-            memorySafetyMarginSec = prefs[Keys.MEMORY_SAFETY_MARGIN] ?: 2.5f
+            memorySafetyMarginSec = prefs[Keys.MEMORY_SAFETY_MARGIN] ?: 2.5f,
+            cloudApiKey = prefs[Keys.CLOUD_API_KEY] ?: "",
+            cloudGameIds = parsedCloudIds
         )
     }
 
+    val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs -> parseSettings(prefs) }
+
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
         context.settingsDataStore.edit { prefs ->
-            val current = AppSettings(
-                language = prefs[Keys.LANGUAGE]?.let { runCatching { AppLanguage.valueOf(it) }.getOrNull() } ?: AppLanguage.ARABIC,
-                themeMode = prefs[Keys.THEME]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() } ?: AppThemeMode.DARK_GLASS,
-                captureQuality = prefs[Keys.CAPTURE_QUALITY]?.let { runCatching { CaptureQuality.valueOf(it) }.getOrNull() } ?: CaptureQuality.BALANCED,
-                processingIntervalMs = prefs[Keys.PROCESSING_INTERVAL_MS] ?: 450L,
-                touchDelayMs = prefs[Keys.TOUCH_DELAY_MS] ?: 180L,
-                defaultMode = prefs[Keys.DEFAULT_MODE]?.let { runCatching { OperatingMode.valueOf(it) }.getOrNull() } ?: OperatingMode.ASSISTED,
-                cloudAiEnabled = prefs[Keys.CLOUD_AI_ENABLED] ?: false,
-                cloudConsentGranted = prefs[Keys.CLOUD_CONSENT_GRANTED] ?: false,
-                debugOverlayEnabled = prefs[Keys.DEBUG_OVERLAY] ?: true,
-                memorySafetyMarginSec = prefs[Keys.MEMORY_SAFETY_MARGIN] ?: 2.5f
-            )
+            val current = parseSettings(prefs)
             val updated = transform(current)
             prefs[Keys.LANGUAGE] = updated.language.name
             prefs[Keys.THEME] = updated.themeMode.name
@@ -74,6 +77,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.CLOUD_CONSENT_GRANTED] = updated.cloudConsentGranted
             prefs[Keys.DEBUG_OVERLAY] = updated.debugOverlayEnabled
             prefs[Keys.MEMORY_SAFETY_MARGIN] = updated.memorySafetyMarginSec
+            prefs[Keys.CLOUD_API_KEY] = updated.cloudApiKey.trim()
+            prefs[Keys.CLOUD_GAME_IDS] = updated.cloudGameIds.joinToString(",")
         }
     }
 }

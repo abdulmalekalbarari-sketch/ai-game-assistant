@@ -15,14 +15,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.aigameassistant.telegram.domain.model.AppLanguage
-import com.aigameassistant.telegram.domain.model.EngineStatus
 import com.aigameassistant.telegram.domain.model.GameId
 import com.aigameassistant.telegram.ui.components.GlassCard
+import com.aigameassistant.telegram.ui.components.GlassOutlineButton
 import com.aigameassistant.telegram.ui.components.GlassPrimaryButton
-import com.aigameassistant.telegram.ui.components.StatusPill
-import com.aigameassistant.telegram.ui.theme.AmberWarn
 import com.aigameassistant.telegram.ui.theme.CyanGlow
 import com.aigameassistant.telegram.ui.theme.EmeraldOk
 import com.aigameassistant.telegram.ui.theme.IndigoGlow
@@ -33,6 +33,7 @@ import com.aigameassistant.telegram.ui.viewmodel.MainUiState
 fun GameLibraryScreen(
     uiState: MainUiState,
     onSelectAndOpen: (GameId) -> Unit,
+    onToggleGameCloudMode: (GameId) -> Unit,
     onOpenDiscovery: () -> Unit
 ) {
     val isAr = uiState.settings.language == AppLanguage.ARABIC
@@ -47,84 +48,66 @@ fun GameLibraryScreen(
         item {
             Spacer(Modifier.height(8.dp))
             Text(
-                text = if (isAr) "مكتبة محركات الألعاب (9 ألعاب)" else "Game Engine Library (9 Games)",
+                text = if (isAr) "مكتبة الألعاب (${uiState.plugins.size} لعبة)" else "Game Library (${uiState.plugins.size} Games)",
                 style = MaterialTheme.typography.headlineSmall,
                 color = tokens.primaryText
             )
             Text(
-                text = if (isAr) "يتم التمييز بوضوح بين المحركات المكتملة والتجريبية والتي تحتاج معايرة." else "Clearly distinguishes implemented, experimental, and calibration-required engines.",
+                text = if (isAr) "يمكنك تبديل أي لعبة بين الذكاء المحلي (📱 سريع بدون إنترنت) أو الذكاء السحابي (🤖 Gemini) في أي وقت." else "Switch any game between Local AI (fast offline) and Cloud AI (Gemini) anytime.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.secondaryText
             )
         }
 
         items(uiState.plugins) { plugin ->
-            val badgeColor = when (plugin.status) {
-                EngineStatus.IMPLEMENTED, EngineStatus.TESTED_ON_DEVICE -> EmeraldOk
-                EngineStatus.EXPERIMENTAL -> CyanGlow
-                EngineStatus.CALIBRATION_REQUIRED -> AmberWarn
-                EngineStatus.PLANNED -> IndigoGlow
-            }
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isAr) "${plugin.nameAr} — ${plugin.nameEn}" else "${plugin.nameEn} — ${plugin.nameAr}",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = tokens.primaryText
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = if (isAr) plugin.shortDescriptionAr else plugin.shortDescriptionEn,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.secondaryText
-                        )
-                    }
-                }
+            val usesCloud = uiState.settings.usesCloudFor(plugin.id)
+            val isSelected = uiState.selectedGameId == plugin.id
+
+            GlassCard(strong = isSelected, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = if (isAr) "${plugin.nameAr} — ${plugin.nameEn}" else "${plugin.nameEn} — ${plugin.nameAr}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (isSelected) CyanGlow else tokens.primaryText,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = if (isAr) plugin.shortDescriptionAr else plugin.shortDescriptionEn,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.secondaryText
+                )
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    StatusPill(
-                        label = if (isAr) plugin.status.labelAr else plugin.status.labelEn,
-                        active = true,
-                        accentColor = badgeColor
+                    GlassOutlineButton(
+                        text = if (usesCloud) {
+                            if (isAr) "🤖 ذكاء سحابي" else "🤖 Cloud AI"
+                        } else {
+                            if (isAr) "📱 ذكاء محلي" else "📱 Local AI"
+                        },
+                        onClick = { onToggleGameCloudMode(plugin.id) },
+                        modifier = Modifier.weight(1f),
+                        borderColor = if (usesCloud) IndigoGlow else EmeraldOk
                     )
                     GlassPrimaryButton(
-                        text = if (isAr) "فتح المحرك" else "Open",
-                        onClick = { onSelectAndOpen(plugin.id) }
+                        text = if (isSelected) {
+                            if (isAr) "مختارة ✓" else "Selected ✓"
+                        } else {
+                            if (isAr) "اختيار اللعبة" else "Select"
+                        },
+                        onClick = { onSelectAndOpen(plugin.id) },
+                        modifier = Modifier.weight(1f),
+                        containerColor = if (isSelected) EmeraldOk else CyanGlow,
+                        contentColor = Color.White
                     )
                 }
             }
         }
 
         item {
-            GlassCard(strong = true, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = if (isAr) "وضع اكتشاف الألعاب غير المعروفة" else "Unknown Game Discovery Mode",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = tokens.primaryText
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = if (isAr) "تحليل واجهة لعبة جديدة وإنشاء ملف قواعد قابل للتجربة في الوضع المساعد." else "Inspect an unfamiliar game UI, define rules, and validate in Assisted Mode.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.secondaryText
-                )
-                Spacer(Modifier.height(10.dp))
-                GlassPrimaryButton(
-                    text = if (isAr) "فتح وضع الاكتشاف" else "Open Discovery",
-                    onClick = onOpenDiscovery,
-                    modifier = Modifier.fillMaxWidth(),
-                    containerColor = IndigoGlow
-                )
-            }
             Spacer(Modifier.height(18.dp))
         }
     }

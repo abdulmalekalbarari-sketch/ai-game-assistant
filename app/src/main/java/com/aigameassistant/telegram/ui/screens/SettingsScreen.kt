@@ -10,19 +10,31 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.aigameassistant.telegram.domain.model.AppLanguage
 import com.aigameassistant.telegram.domain.model.AppThemeMode
 import com.aigameassistant.telegram.domain.model.CaptureQuality
 import com.aigameassistant.telegram.ui.components.GlassCard
 import com.aigameassistant.telegram.ui.components.GlassOutlineButton
+import com.aigameassistant.telegram.ui.components.GlassPrimaryButton
+import com.aigameassistant.telegram.ui.components.StatusPill
+import com.aigameassistant.telegram.ui.theme.AmberWarn
 import com.aigameassistant.telegram.ui.theme.CyanGlow
+import com.aigameassistant.telegram.ui.theme.EmeraldOk
 import com.aigameassistant.telegram.ui.theme.LocalGlassTokens
 import com.aigameassistant.telegram.ui.viewmodel.MainUiState
 
@@ -34,11 +46,14 @@ fun SettingsScreen(
     onQualityChange: (CaptureQuality) -> Unit,
     onIntervalChange: (Long) -> Unit,
     onTouchDelayChange: (Long) -> Unit,
-    onCloudToggle: (Boolean) -> Unit
+    onCloudToggle: (Boolean) -> Unit,
+    onSaveApiKey: (String) -> Unit
 ) {
     val s = uiState.settings
     val isAr = s.language == AppLanguage.ARABIC
     val tokens = LocalGlassTokens.current
+    var apiKeyInput by remember(s.cloudApiKey) { mutableStateOf(s.cloudApiKey) }
+    var savedBanner by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -49,10 +64,70 @@ fun SettingsScreen(
         item {
             Spacer(Modifier.height(8.dp))
             Text(
-                text = if (isAr) "الإعدادات والخصوصية" else "Settings & Privacy",
+                text = if (isAr) "الإعدادات والذكاء السحابي" else "Settings & Cloud AI",
                 style = MaterialTheme.typography.headlineSmall,
                 color = tokens.primaryText
             )
+        }
+
+        // Gemini API Key Card
+        item {
+            GlassCard(strong = true, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isAr) "مفتاح Gemini API (للألعاب السحابية)" else "Gemini API Key",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = tokens.primaryText,
+                        fontWeight = FontWeight.Bold
+                    )
+                    StatusPill(
+                        label = if (s.cloudApiKey.isNotBlank()) {
+                            if (isAr) "محفوظ ✓" else "Saved ✓"
+                        } else {
+                            if (isAr) "غير مضاف" else "Not Set"
+                        },
+                        active = s.cloudApiKey.isNotBlank(),
+                        accentColor = if (s.cloudApiKey.isNotBlank()) EmeraldOk else AmberWarn
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (isAr) "يُحفظ المفتاح محلياً وسرياً على جوالك فقط، ويُستخدم عند الضغط على زر (🤖 ذكاء) في الاختصار العائم." else "Stored locally on your device only and used when tapping 🤖 on the floating bar.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.secondaryText
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = apiKeyInput,
+                    onValueChange = {
+                        apiKeyInput = it
+                        savedBanner = false
+                    },
+                    label = { Text(if (isAr) "الصق مفتاح Gemini API هنا" else "Paste Gemini API Key") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                GlassPrimaryButton(
+                    text = if (savedBanner) {
+                        if (isAr) "تم الحفظ بنجاح ✓" else "Saved ✓"
+                    } else {
+                        if (isAr) "حفظ المفتاح" else "Save API Key"
+                    },
+                    onClick = {
+                        onSaveApiKey(apiKeyInput)
+                        savedBanner = true
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = EmeraldOk,
+                    contentColor = Color.White
+                )
+            }
         }
 
         item {
@@ -100,7 +175,7 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                     CaptureQuality.entries.forEach { q ->
                         GlassOutlineButton(
-                            text = if (isAr) q.name else q.name,
+                            text = q.name,
                             onClick = { onQualityChange(q) },
                             modifier = Modifier.weight(1f),
                             borderColor = if (s.captureQuality == q) CyanGlow else tokens.secondaryText
@@ -108,52 +183,28 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                Text("${if (isAr) "تردد المعالجة" else "Processing Interval"}: ${s.processingIntervalMs} ms", color = tokens.primaryText)
+                Text("${if (isAr) "سرعة اللعب المحلي" else "Local Speed"}: ${s.processingIntervalMs} ms", color = tokens.primaryText)
                 Slider(
                     value = s.processingIntervalMs.toFloat(),
                     onValueChange = { onIntervalChange(it.toLong()) },
-                    valueRange = 200f..1200f
+                    valueRange = 60f..1200f
                 )
                 Text("${if (isAr) "تأخير اللمس" else "Touch Delay"}: ${s.touchDelayMs} ms", color = tokens.primaryText)
                 Slider(
                     value = s.touchDelayMs.toFloat(),
                     onValueChange = { onTouchDelayChange(it.toLong()) },
-                    valueRange = 50f..600f
+                    valueRange = 0f..500f
                 )
             }
         }
 
         item {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Text(if (isAr) "الذكاء السحابي والخصوصية" else "Cloud AI & Privacy", style = MaterialTheme.typography.titleMedium, color = tokens.primaryText)
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (isAr) "تفعيل الذكاء السحابي (اختياري)" else "Enable Cloud AI (Optional)",
-                        color = tokens.primaryText
-                    )
-                    Switch(checked = s.cloudAiEnabled, onCheckedChange = onCloudToggle)
-                }
-                Text(
-                    text = if (isAr) "لا يتم إرسال أي لقطة شاشة كاملة أبداً. يتم قص منطقة اللعبة فقط بعد موافقتك الصريحة، ولا تُحفظ مفاتيح API داخل التطبيق." else "Full-screen captures are never uploaded. Only cropped game ROIs are sent with explicit consent; no hardcoded API keys.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.secondaryText
-                )
-            }
-        }
-
-        item {
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Text(if (isAr) "معلومات التشخيص للجهاز" else "Device Diagnostics", style = MaterialTheme.typography.titleMedium, color = tokens.primaryText)
+                Text(if (isAr) "معلومات الجهاز" else "Device Info", style = MaterialTheme.typography.titleMedium, color = tokens.primaryText)
                 Spacer(Modifier.height(6.dp))
                 Text("Device: ${Build.MANUFACTURER} ${Build.MODEL}", color = tokens.secondaryText)
                 Text("Android API: ${Build.VERSION.SDK_INT} (Release ${Build.VERSION.RELEASE})", color = tokens.secondaryText)
-                Text("Frames Processed: ${uiState.captureStatus.framesProcessed} | Skipped Static: ${uiState.captureStatus.framesSkippedStatic}", color = tokens.secondaryText)
-                Text("Registered Plugins: ${uiState.plugins.size}", color = tokens.secondaryText)
+                Text("Cloud Games: ${s.cloudGameIds.size} | Total Plugins: ${uiState.plugins.size}", color = tokens.secondaryText)
             }
             Spacer(Modifier.height(18.dp))
         }

@@ -55,7 +55,7 @@ class DecisionEngine(
                 null
             }
 
-            if (currentState.isGameOver || currentState.turnOwner == TurnOwner.OPPONENT) {
+            if (currentState.isGameOver || currentState.turnOwner != TurnOwner.PLAYER) {
                 lastState = currentState
                 return DecisionCycleOutput(
                     gameState = currentState,

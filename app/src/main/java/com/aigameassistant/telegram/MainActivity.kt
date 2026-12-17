@@ -200,7 +200,8 @@ private fun MainAppShell(
                         onStopCapture = { viewModel.stopAssistantImmediately() },
                         onSelectMode = { viewModel.setOperatingMode(it) },
                         onSpeedChange = { viewModel.updateProcessingInterval(it) },
-                        onToggleTheme = { viewModel.updateTheme(it) }
+                        onToggleTheme = { viewModel.updateTheme(it) },
+                        onToggleCurrentGameCloud = { viewModel.toggleGameCloudMode(uiState.selectedGameId) }
                     )
                 }
                 composable(AppRoute.LIBRARY.route) {
@@ -213,6 +214,7 @@ private fun MainAppShell(
                                 popUpTo(AppRoute.DASHBOARD.route)
                             }
                         },
+                        onToggleGameCloudMode = { viewModel.toggleGameCloudMode(it) },
                         onOpenDiscovery = { navController.navigate(AppRoute.DISCOVERY.route) }
                     )
                 }
@@ -253,7 +255,8 @@ private fun MainAppShell(
                         onQualityChange = { viewModel.updateCaptureQuality(it) },
                         onIntervalChange = { viewModel.updateProcessingInterval(it) },
                         onTouchDelayChange = { viewModel.updateTouchDelay(it) },
-                        onCloudToggle = { enabled -> viewModel.updateCloudAiToggle(enabled, consentGranted = enabled) }
+                        onCloudToggle = { enabled -> viewModel.updateCloudAiToggle(enabled, consentGranted = enabled) },
+                        onSaveApiKey = { viewModel.updateCloudApiKey(it) }
                     )
                 }
             }

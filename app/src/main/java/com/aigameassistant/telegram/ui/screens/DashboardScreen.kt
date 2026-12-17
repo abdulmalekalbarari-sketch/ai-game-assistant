@@ -55,7 +55,8 @@ fun DashboardScreen(
     onStopCapture: () -> Unit,
     onSelectMode: (OperatingMode) -> Unit,
     onSpeedChange: (Long) -> Unit,
-    onToggleTheme: (AppThemeMode) -> Unit
+    onToggleTheme: (AppThemeMode) -> Unit,
+    onToggleCurrentGameCloud: () -> Unit
 ) {
     val isAr = uiState.settings.language == AppLanguage.ARABIC
     val tokens = LocalGlassTokens.current
@@ -159,6 +160,18 @@ fun DashboardScreen(
                     } ?: "",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.secondaryText
+                )
+                Spacer(Modifier.height(10.dp))
+                val usesCloud = uiState.settings.usesCloudFor(uiState.selectedGameId)
+                GlassOutlineButton(
+                    text = if (usesCloud) {
+                        if (isAr) "نوع الذكاء لهذه اللعبة: 🤖 سحابي (اضغط للتبديل لمحلي)" else "AI Mode: 🤖 Cloud (Tap for Local)"
+                    } else {
+                        if (isAr) "نوع الذكاء لهذه اللعبة: 📱 محلي (اضغط للتبديل لسحابي)" else "AI Mode: 📱 Local (Tap for Cloud)"
+                    },
+                    onClick = onToggleCurrentGameCloud,
+                    modifier = Modifier.fillMaxWidth(),
+                    borderColor = if (usesCloud) CyanGlow else EmeraldOk
                 )
             }
         }

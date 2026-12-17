@@ -101,11 +101,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 onFrameReceived(frame)
             }
         }
+        viewModelScope.launch {
+            ScreenCaptureManager.cloudFrameRequests.collect { frame ->
+                runCloudMoveForFrame(frame)
+            }
+        }
     }
 
     private suspend fun onFrameReceived(frame: FrameData) {
         lastFrame = frame
         val state = _uiState.value
+        if (state.settings.usesCloudFor(state.selectedGameId)) {
+            ScreenCaptureManager.updateFloatingStatus("وضع Gemini السحابي — اضغط 🤖 وقت دورك")
+            return
+        }
         val calibration = state.calibrations[state.selectedGameId]
             ?: container.pluginManager.getPlugin(state.selectedGameId)?.defaultCalibration
             ?: return
@@ -288,6 +297,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             container.settingsRepository.updateSettings {
                 it.copy(cloudAiEnabled = enabled, cloudConsentGranted = consentGranted)
+            }
+        }
+    }
+
+    fun updateCloudApiKey(apiKey: String) {
+        viewModelScope.launch {
+            container.settingsRepository.updateSettings {
+                it.copy(cloudApiKey = apiKey.trim(), cloudAiEnabled = apiKey.isNotBlank(), cloudConsentGranted = true)
+            }
+        }
+    }
+
+    fun toggleGameCloudMode(gameId: GameId) {
+        viewModelScope.launch {
+            container.settingsRepository.updateSettings { current ->
+                val next = current.cloudGameIds.toMutableSet()
+                if (next.contains(gameId.id)) next.remove(gameId.id) else next.add(gameId.id)
+                current.copy(cloudGameIds = next)
+            }
+        }
+    }
+
+    private suspend fun runCloudMoveForFrame(frame: FrameData) {
+        val state = _uiState.value
+        val plugin = container.pluginManager.getPlugin(state.selectedGameId)
+        val nameAr = plugin?.nameAr ?: state.selectedGameId.id
+        val nameEn = plugin?.nameEn ?: state.selectedGameId.id
+
+        ScreenCaptureManager.updateFloatingStatus("🤖 جاري تحليل $nameAr عبر Gemini...")
+        val decision = container.cloudAIRepository.analyzeGameScreenshot(
+            apiKey = state.settings.cloudApiKey,
+            gameNameAr = nameAr,
+            gameNameEn = nameEn,
+            frame = frame
+        )
+        if (!decision.success) {
+            ScreenCaptureManager.updateFloatingStatus("⚠️ ${decision.labelAr}")
+            _uiState.update { it.copy(statusMessageAr = "${decision.labelAr}: ${decision.reasonAr}") }
+            return
+        }
+
+        ScreenCaptureManager.updateFloatingStatus("🤖 ${decision.labelAr}")
+        _uiState.update { it.copy(statusMessageAr = "Gemini: ${decision.labelAr} (${decision.reasonAr})") }
+
+        val action = decision.action
+        if (action != null && state.operatingMode == OperatingMode.AUTOMATIC) {
+            val service = TouchAutomationService.getInstance()
+            if (service != null) {
+                service.clearEmergencyStop()
+                service.executeAction(action, state.settings.touchDelayMs)
             }
         }
     }

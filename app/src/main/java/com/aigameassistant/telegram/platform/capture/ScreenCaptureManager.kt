@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 data class CaptureStatus(
     val isCapturing: Boolean = false,
-    val isPaused: Boolean = false,
+    val isPaused: Boolean = true,
     val width: Int = 0,
     val height: Int = 0,
     val framesProcessed: Long = 0,
@@ -23,8 +23,8 @@ data class CaptureStatus(
 )
 
 /**
- * Coordinates MediaProjection foreground service lifecycle and publishes captured frames
- * to the Vision/Decision pipeline. Requires explicit user consent before starting.
+ * Coordinates MediaProjection foreground service, embedded Floating Control Bar,
+ * live local frames, and on-demand single-frame Gemini Cloud AI requests.
  */
 object ScreenCaptureManager {
     private val _status = MutableStateFlow(CaptureStatus())
@@ -33,12 +33,19 @@ object ScreenCaptureManager {
     private val _frames = MutableSharedFlow<FrameData>(extraBufferCapacity = 2)
     val frames: SharedFlow<FrameData> = _frames.asSharedFlow()
 
+    private val _cloudFrameRequests = MutableSharedFlow<FrameData>(extraBufferCapacity = 1)
+    val cloudFrameRequests: SharedFlow<FrameData> = _cloudFrameRequests.asSharedFlow()
+
+    private val _floatingStatusText = MutableStateFlow("جاهز — ادخل اللعبة واضغط ▶ أو 🤖")
+    val floatingStatusText: StateFlow<String> = _floatingStatusText.asStateFlow()
+
     fun startCapture(
         context: Context,
         resultCode: Int,
         resultData: Intent,
         intervalMs: Long = 450L,
-        quality: CaptureQuality = CaptureQuality.BALANCED
+        quality: CaptureQuality = CaptureQuality.BALANCED,
+        gameTitle: String = "مساعد الألعاب"
     ) {
         val intent = Intent(context, ScreenCaptureService::class.java).apply {
             action = ScreenCaptureService.ACTION_START
@@ -46,6 +53,7 @@ object ScreenCaptureManager {
             putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, resultData)
             putExtra(ScreenCaptureService.EXTRA_INTERVAL_MS, intervalMs)
             putExtra(ScreenCaptureService.EXTRA_SCALE_FACTOR, quality.scaleFactor)
+            putExtra(ScreenCaptureService.EXTRA_GAME_TITLE, gameTitle)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.startForegroundService(intent)
@@ -58,21 +66,25 @@ object ScreenCaptureManager {
         val intent = Intent(context, ScreenCaptureService::class.java).apply {
             action = ScreenCaptureService.ACTION_PAUSE
         }
-        context.startService(intent)
+        runCatching { context.startService(intent) }
     }
 
     fun resumeCapture(context: Context) {
         val intent = Intent(context, ScreenCaptureService::class.java).apply {
             action = ScreenCaptureService.ACTION_RESUME
         }
-        context.startService(intent)
+        runCatching { context.startService(intent) }
     }
 
     fun stopCapture(context: Context) {
         val intent = Intent(context, ScreenCaptureService::class.java).apply {
             action = ScreenCaptureService.ACTION_STOP
         }
-        context.startService(intent)
+        runCatching { context.startService(intent) }
+    }
+
+    fun updateFloatingStatus(text: String) {
+        _floatingStatusText.value = text
     }
 
     internal fun updateStatus(transform: (CaptureStatus) -> CaptureStatus) {
@@ -81,5 +93,9 @@ object ScreenCaptureManager {
 
     internal fun emitFrame(frame: FrameData) {
         _frames.tryEmit(frame)
+    }
+
+    internal fun emitCloudFrame(frame: FrameData) {
+        _cloudFrameRequests.tryEmit(frame)
     }
 }
