@@ -295,8 +295,7 @@ data class AppSettings(
             GameId.BILLIARDS.name,
             GameId.ARCHERY.name,
             GameId.SOCCER.name,
-            GameId.SNOWBALL.name,
-            GameId.NUMBERS.name
+            GameId.SNOWBALL.name
         )
     }
 }

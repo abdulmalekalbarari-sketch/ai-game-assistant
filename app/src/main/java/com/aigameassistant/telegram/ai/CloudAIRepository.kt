@@ -38,8 +38,10 @@ class CloudAIRepository {
 
     private data class ModelEndpoint(val apiVersion: String, val modelName: String)
 
-    @Volatile
-    private var cachedEndpoint: ModelEndpoint? = null
+    companion object {
+        @Volatile
+        private var cachedEndpoint: ModelEndpoint? = null
+    }
 
     suspend fun testConnection(apiKey: String?): CloudAIResponse = withContext(Dispatchers.IO) {
         val key = apiKey?.trim().orEmpty()
@@ -300,10 +302,15 @@ class CloudAIRepository {
                     )
                 }
             }
-            val payload = JSONObject().put(
-                "contents",
-                JSONArray().put(JSONObject().put("parts", parts))
-            )
+            val genConfig = JSONObject()
+                .put("maxOutputTokens", 90)
+                .put("temperature", 0.2)
+            if (model.contains("2.5")) {
+                genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+            val payload = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                .put("generationConfig", genConfig)
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
 
@@ -347,9 +354,14 @@ class CloudAIRepository {
     }
 
     private fun encodeFrameToBase64Jpeg(frame: FrameData): String {
-        val bmp = Bitmap.createBitmap(frame.pixels, frame.width, frame.height, Bitmap.Config.ARGB_8888)
+        val raw = Bitmap.createBitmap(frame.pixels, frame.width, frame.height, Bitmap.Config.ARGB_8888)
+        val maxH = 640
+        val bmp = if (raw.height > maxH) {
+            val newW = (raw.width * maxH / raw.height).coerceAtLeast(180)
+            Bitmap.createScaledBitmap(raw, newW, maxH, true).also { if (it !== raw) raw.recycle() }
+        } else raw
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
+        bmp.compress(Bitmap.CompressFormat.JPEG, 58, out)
         bmp.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }

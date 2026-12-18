@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
 import com.aigameassistant.telegram.domain.model.CaptureQuality
+import com.aigameassistant.telegram.domain.model.NormalizedPoint
 import com.aigameassistant.telegram.domain.model.NormalizedRect
 import com.aigameassistant.telegram.vision.FrameData
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -25,8 +26,20 @@ data class CaptureStatus(
 )
 
 /**
- * Holds real cropped face-up card thumbnails for the transparent X-Ray Memory Overlay.
- * Drawing the actual mini-photo over closed cards eliminates color-matching ambiguity 100%.
+ * A non-touchable circular highlight drawn on screen (for Similarity shapes or Numbers).
+ * - isMatched = false -> thin neon-green ring showing every detected shape/number
+ * - isMatched = true  -> thick glowing double neon-green ring highlighting the matching pair to tap
+ */
+data class HighlightCircle(
+    val cx: Float,
+    val cy: Float,
+    val radiusNormW: Float,
+    val isMatched: Boolean = false
+)
+
+/**
+ * Holds real cropped face-up card thumbnails for the transparent X-Ray Memory Overlay,
+ * plus circular target highlights for Similarity and Numbers.
  */
 data class MemoryXRayState(
     val active: Boolean = false,
@@ -37,7 +50,8 @@ data class MemoryXRayState(
     val hiddenCardThumbnails: Map<Int, Bitmap> = emptyMap(),
     /** slotIndex -> optional pair highlight color ARGB if matched */
     val pairBadgeColors: Map<Int, Int> = emptyMap(),
-    val highlightPoint: com.aigameassistant.telegram.domain.model.NormalizedPoint? = null
+    val highlightPoint: NormalizedPoint? = null,
+    val highlightCircles: List<HighlightCircle> = emptyList()
 )
 
 /**

@@ -28,7 +28,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class MainUiState(
     val settings: AppSettings = AppSettings(),
@@ -111,6 +113,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             ScreenCaptureManager.clearMemoryTrigger.collect {
                 container.memoryGameEngine.resetState()
+                container.localAIEngine.resetSession(_uiState.value.selectedGameId)
             }
         }
     }
@@ -126,12 +129,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: container.pluginManager.getPlugin(state.selectedGameId)?.defaultCalibration
             ?: return
 
-        val output = container.localAIEngine.analyzeAndDecide(
-            gameId = state.selectedGameId,
-            frame = frame,
-            calibration = calibration,
-            mode = state.operatingMode
-        )
+        val output = withContext(Dispatchers.Default) {
+            container.localAIEngine.analyzeAndDecide(
+                gameId = state.selectedGameId,
+                frame = frame,
+                calibration = calibration,
+                mode = state.operatingMode
+            )
+        }
 
         val memDebug = output.gameState.extras[MemoryGameEngine.EXTRA_DEBUG_STATE] as? MemoryDebugBoardState
 
@@ -156,12 +161,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectGame(gameId: GameId) {
+        val prevGameId = _uiState.value.selectedGameId
+        container.pluginManager.getPlugin(prevGameId)?.resetState()
         container.localAIEngine.resetSession(gameId)
         val p = container.pluginManager.getPlugin(gameId)
         ScreenCaptureManager.setActiveGameInfo(p?.nameAr ?: gameId.name, p?.nameEn ?: gameId.name)
-        if (gameId != com.aigameassistant.telegram.domain.model.GameId.MEMORY) {
-            ScreenCaptureManager.updateMemoryXRay(com.aigameassistant.telegram.platform.capture.MemoryXRayState(active = false))
+        ScreenCaptureManager.updateMemoryXRay(com.aigameassistant.telegram.platform.capture.MemoryXRayState(active = false))
+        if (_uiState.value.captureStatus.isCapturing && !_uiState.value.captureStatus.isPaused) {
+            TouchAutomationService.getInstance()?.clearEmergencyStop()
         }
+        ScreenCaptureManager.updateFloatingStatus("تم اختيار: ${p?.nameAr ?: gameId.name} — جاهز")
         _uiState.update {
             it.copy(
                 selectedGameId = gameId,

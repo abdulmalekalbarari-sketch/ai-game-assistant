@@ -1,6 +1,15 @@
 package com.aigameassistant.telegram.games.catalog
 
+import android.graphics.Bitmap
 import com.aigameassistant.telegram.domain.model.ActionVerificationResult
+import com.aigameassistant.telegram.platform.capture.HighlightCircle
+import com.aigameassistant.telegram.platform.capture.MemoryXRayState
+import com.aigameassistant.telegram.platform.capture.ScreenCaptureManager
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.TimeUnit
 import com.aigameassistant.telegram.domain.model.CalibrationProfile
 import com.aigameassistant.telegram.domain.model.EngineStatus
 import com.aigameassistant.telegram.domain.model.GameId
@@ -74,31 +83,214 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
     override val id = GameId.NUMBERS
     override val nameAr = "أرقام"
     override val nameEn = "Numbers"
-    override val shortDescriptionAr = "رصد الرقم الظاهر في الصندوق العلوي وإيجاده على اللوحة أولاً حتى 10 نقاط"
-    override val shortDescriptionEn = "Target number matcher on tilted-number board to 10"
-    override val status = EngineStatus.EXPERIMENTAL
-    override val defaultCalibration = CalibrationProfile(GameId.NUMBERS, NormalizedRect(0.05f, 0.24f, 0.95f, 0.80f), 5, 4)
+    override val shortDescriptionAr = "رسم دوائر خضراء حول جميع الأرقام وتمييز الرقم المطابق للصندوق العلوي ونقره فوراً"
+    override val shortDescriptionEn = "Offline ML Kit OCR with high-contrast cleaning, green rings on all numbers & instant tap"
+    override val status = EngineStatus.IMPLEMENTED
+    override val defaultCalibration = CalibrationProfile(GameId.NUMBERS, NormalizedRect(0.04f, 0.29f, 0.96f, 0.93f), 5, 4)
+
+    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
     private var matchedPt: NormalizedPoint? = null
-    override fun resetState() { matchedPt = null }
-    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
-        val targetSig = vision.extractSignature(frame.cropNormalized(NormalizedRect(0.42f, 0.14f, 0.58f, 0.22f)))
-        val cells = vision.computeGridCells(frame.width, frame.height, calibration.boardRegion, 5, 4, 0.08f)
-        var bestSim = 0f
-        var bestIdx = -1
-        cells.forEachIndexed { idx, rect ->
-            val sim = vision.computeSimilarity(targetSig, vision.extractSignature(frame.crop(rect)))
-            if (sim > bestSim) { bestSim = sim; bestIdx = idx }
-        }
-        matchedPt = if (bestSim >= 0.82f && bestIdx >= 0) {
-            val r = cells[bestIdx]
-            NormalizedPoint(r.centerX / frame.width, r.centerY / frame.height)
-        } else null
-        return GameState(id, frame.timestampMs, TurnOwner.PLAYER, summaryAr = if (matchedPt != null) "تم رصد الرقم المستهدف!" else "جاري البحث عن الرقم في اللوحة...", summaryEn = if (matchedPt != null) "Target number located" else "Scanning numbers...", confidence = bestSim)
+    private var lastTargetDigits: String = ""
+    private var lastTapTimestampMs: Long = 0L
+    private var scoreCount: Int = 0
+
+    override fun resetState() {
+        matchedPt = null
+        lastTargetDigits = ""
+        lastTapTimestampMs = 0L
+        scoreCount = 0
+        ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
     }
+
+    private fun isOwnNeonGreen(r: Int, g: Int, b: Int): Boolean =
+        r < 50 && g > 220 && b < 60
+
+    private fun isMaroonPx(frame: FrameData, xNorm: Float, yNorm: Float): Boolean {
+        val px = frame.pixelAt((xNorm * frame.width).toInt().coerceIn(0, frame.width - 1), (yNorm * frame.height).toInt().coerceIn(0, frame.height - 1))
+        val r = (px shr 16) and 0xFF
+        val g = (px shr 8) and 0xFF
+        val b = px and 0xFF
+        return r in 75..170 && g < 80 && b < 80
+    }
+
+    private fun isYellowPaperPx(frame: FrameData, xNorm: Float, yNorm: Float): Boolean {
+        val px = frame.pixelAt((xNorm * frame.width).toInt().coerceIn(0, frame.width - 1), (yNorm * frame.height).toInt().coerceIn(0, frame.height - 1))
+        val r = (px shr 16) and 0xFF
+        val g = (px shr 8) and 0xFF
+        val b = px and 0xFF
+        return r > 195 && g > 170 && b in 70..185 && (r - b) > 35
+    }
+
+    private fun isNumbersScreenActive(frame: FrameData): Boolean {
+        if (frame.width < 80 || frame.height < 120) return false
+        val hasMaroon = isMaroonPx(frame, 0.20f, 0.08f) || isMaroonPx(frame, 0.50f, 0.08f) || isMaroonPx(frame, 0.80f, 0.08f)
+        val hasYellow = isYellowPaperPx(frame, 0.12f, 0.22f) || isYellowPaperPx(frame, 0.88f, 0.22f)
+        return hasMaroon && hasYellow
+    }
+
+    /**
+     * Produces a crisp high-contrast black-on-white Bitmap for ML Kit OCR:
+     * - Strips yellow lined paper & ruled lines & our own neon-green overlay rings to pure white
+     * - Darkens colored/faded digits to sharp black for maximum OCR accuracy even on tilted numbers
+     */
+    private fun cropCleanOcrBitmap(frame: FrameData, rect: NormalizedRect, isTargetBox: Boolean): Bitmap? {
+        val x0 = (rect.left * frame.width).toInt().coerceIn(0, frame.width - 2)
+        val y0 = (rect.top * frame.height).toInt().coerceIn(0, frame.height - 2)
+        val x1 = (rect.right * frame.width).toInt().coerceIn(x0 + 1, frame.width)
+        val y1 = (rect.bottom * frame.height).toInt().coerceIn(y0 + 1, frame.height)
+        val cw = x1 - x0
+        val ch = y1 - y0
+        if (cw < 16 || ch < 16) return null
+
+        val sub = IntArray(cw * ch)
+        for (y in 0 until ch) {
+            val fy = y0 + y
+            val rowOff = fy * frame.width
+            val dstOff = y * cw
+            for (x in 0 until cw) {
+                val px = frame.pixels[rowOff + x0 + x]
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+
+                val isBg = if (isTargetBox) {
+                    // Inside top white box: bright cream/white is background; even faded gray digits (< 218) are ink
+                    isOwnNeonGreen(r, g, b) || (r > 218 && g > 214 && b > 195)
+                } else {
+                    // On yellow lined paper: strip yellow paper, horizontal ruled lines, and our neon-green rings
+                    val isYellowOrRuleLine = r > 180 && g > 160 && b in 75..190 && (r - b) > 25
+                    val isBrightNeutral = r > 215 && g > 215 && b > 200
+                    isOwnNeonGreen(r, g, b) || isYellowOrRuleLine || isBrightNeutral
+                }
+                sub[dstOff + x] = if (isBg) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+            }
+        }
+        val raw = Bitmap.createBitmap(sub, cw, ch, Bitmap.Config.ARGB_8888)
+        return if (isTargetBox) {
+            Bitmap.createScaledBitmap(raw, cw * 2, ch * 2, true).also { raw.recycle() }
+        } else {
+            raw
+        }
+    }
+
+    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        if (!isNumbersScreenActive(frame)) {
+            matchedPt = null
+            lastTapTimestampMs = 0L
+            ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
+            return GameState(
+                id, frame.timestampMs, TurnOwner.UNKNOWN,
+                summaryAr = "بانتظار شاشة لعبة الأرقام...",
+                summaryEn = "Waiting for Numbers screen...",
+                confidence = 0.2f
+            )
+        }
+
+        // Inner crop of top white target box (avoids dark border frame)
+        val targetBoxRect = NormalizedRect(0.385f, 0.172f, 0.615f, 0.268f)
+        val boardRect = calibration.boardRegion
+        var targetDigits = ""
+        var foundPt: NormalizedPoint? = null
+        val circles = ArrayList<HighlightCircle>()
+
+        val targetBmp = cropCleanOcrBitmap(frame, targetBoxRect, isTargetBox = true)
+        if (targetBmp != null) {
+            try {
+                val res = Tasks.await(recognizer.process(InputImage.fromBitmap(targetBmp, 0)), 450L, TimeUnit.MILLISECONDS)
+                targetDigits = res.text.filter { it.isDigit() }
+            } catch (_: Throwable) {
+            } finally {
+                targetBmp.recycle()
+            }
+        }
+
+        if (targetDigits.isNotEmpty()) {
+            lastTargetDigits = targetDigits
+        }
+
+        val boardBmp = cropCleanOcrBitmap(frame, boardRect, isTargetBox = false)
+        if (boardBmp != null) {
+            try {
+                val res = Tasks.await(recognizer.process(InputImage.fromBitmap(boardBmp, 0)), 600L, TimeUnit.MILLISECONDS)
+                for (block in res.textBlocks) {
+                    for (line in block.lines) {
+                        for (el in line.elements) {
+                            val elDigits = el.text.filter { it.isDigit() }
+                            val box = el.boundingBox
+                            if (elDigits.isNotEmpty() && box != null) {
+                                val nx = (boardRect.left + (box.exactCenterX() / boardBmp.width.toFloat()) * boardRect.width).coerceIn(0.05f, 0.95f)
+                                val ny = (boardRect.top + (box.exactCenterY() / boardBmp.height.toFloat()) * boardRect.height).coerceIn(0.28f, 0.94f)
+                                val radNormW = ((kotlin.math.max(box.width(), box.height()) * 0.65f / boardBmp.width.toFloat()) * boardRect.width + 0.015f).coerceIn(0.045f, 0.095f)
+                                val isMatch = targetDigits.isNotEmpty() && elDigits == targetDigits && foundPt == null
+                                if (isMatch) {
+                                    foundPt = NormalizedPoint(nx, ny)
+                                }
+                                circles.add(HighlightCircle(nx, ny, radNormW, isMatched = isMatch))
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                boardBmp.recycle()
+            }
+        }
+
+        // Also ring the top target box itself (double glowing ring when matched!)
+        if (targetDigits.isNotEmpty()) {
+            circles.add(HighlightCircle(0.50f, 0.220f, 0.105f, isMatched = foundPt != null))
+        }
+
+        val cooldownReady = (frame.timestampMs - lastTapTimestampMs) >= 460L
+        matchedPt = if (foundPt != null && cooldownReady) foundPt else null
+
+        ScreenCaptureManager.updateMemoryXRay(
+            MemoryXRayState(
+                active = circles.isNotEmpty(),
+                highlightPoint = null,
+                highlightCircles = circles
+            )
+        )
+
+        if (foundPt != null) {
+            ScreenCaptureManager.updateFloatingStatus("⚡ الرقم ($targetDigits) — تم تحديده بالأخضر والنقر!")
+        } else if (targetDigits.isNotEmpty()) {
+            ScreenCaptureManager.updateFloatingStatus("🔍 رصد ${circles.size - 1} رقم — البحث عن ($targetDigits)...")
+        } else {
+            ScreenCaptureManager.updateFloatingStatus("🔍 قراءة الرقم في الصندوق العلوي...")
+        }
+
+        return GameState(
+            id,
+            frame.timestampMs,
+            turnOwner = if (matchedPt != null) TurnOwner.PLAYER else TurnOwner.UNKNOWN,
+            playerScore = scoreCount,
+            summaryAr = if (matchedPt != null) "تم رصد الرقم ($targetDigits)!" else "البحث عن الرقم ($lastTargetDigits)...",
+            summaryEn = if (matchedPt != null) "Found number ($targetDigits)!" else "Scanning for ($lastTargetDigits)...",
+            confidence = if (foundPt != null) 0.96f else 0.35f
+        )
+    }
+
     override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile) =
-        matchedPt?.let { listOf(LegalMove("num_tap", "نقر الرقم المطابق", "Tap matched number", TouchAction.Tap(it, 35L, "نقر الرقم", "Tap number"))) } ?: emptyList()
-    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) = legalMoves.map { ScoredMove(it, 100.0, "أعلى تطابق للرقم المستهدف", "Highest number match") }
-    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState) = ActionVerificationResult(true, "تم النقر على الرقم", "Number tapped", true)
+        matchedPt?.let {
+            listOf(
+                LegalMove(
+                    "num_tap",
+                    "نقر الرقم المطابق ($lastTargetDigits)",
+                    "Tap matched number ($lastTargetDigits)",
+                    TouchAction.Tap(it, 24L, "نقر الرقم المطابق", "Tap matched number")
+                )
+            )
+        } ?: emptyList()
+
+    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) =
+        legalMoves.map { ScoredMove(it, 100.0, "تطابق رقمي فوري عبر OCR محلي عالي التباين", "Exact offline high-contrast ML Kit OCR match") }
+
+    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult {
+        lastTapTimestampMs = newState.timestampMs
+        scoreCount++
+        return ActionVerificationResult(true, "تم النقر على الرقم $lastTargetDigits", "Tapped number $lastTargetDigits", true)
+    }
 }
 
 /** كورة ثلج (Snowball) — Reverse-drag slingshot aimed at opponent's head */

@@ -155,6 +155,7 @@ class ScreenCaptureService : Service() {
             }
             ACTION_RESUME -> {
                 isPaused = false
+                lastEmittedFrame = null
                 TouchAutomationService.getInstance()?.clearEmergencyStop()
                 ScreenCaptureManager.updateStatus { it.copy(isPaused = false) }
                 ScreenCaptureManager.updateFloatingStatus("يعمل الآن...")
@@ -424,6 +425,7 @@ class ScreenCaptureService : Service() {
                     ScreenCaptureManager.updateStatus { it.copy(isPaused = true) }
                     ScreenCaptureManager.updateFloatingStatus("متوقف مؤقتاً")
                 } else {
+                    lastEmittedFrame = null
                     TouchAutomationService.getInstance()?.clearEmergencyStop()
                     ScreenCaptureManager.updateStatus { it.copy(isPaused = false) }
                     ScreenCaptureManager.updateFloatingStatus("يعمل الآن...")
@@ -645,20 +647,45 @@ class ScreenCaptureService : Service() {
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            // 1. Draw glowing green target ring if Similarity (or another game) found a match point
+            // 1. Draw neon-green rings around all detected shapes/numbers + thick double ring on the matching pair
+            if (s.highlightCircles.isNotEmpty()) {
+                val thinRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 3.5f
+                    color = Color.parseColor("#FF00FF18")
+                }
+                val matchRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 9.5f
+                    color = Color.parseColor("#FF00FF18")
+                }
+                val matchOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 4.0f
+                    color = Color.parseColor("#FF00FF18")
+                }
+                for (c in s.highlightCircles) {
+                    val cx = c.cx * w
+                    val cy = c.cy * h
+                    val rad = (c.radiusNormW * w).coerceIn(w * 0.035f, w * 0.14f)
+                    if (c.isMatched) {
+                        canvas.drawCircle(cx, cy, rad, matchRingPaint)
+                        canvas.drawCircle(cx, cy, rad + 11f, matchOuterPaint)
+                    } else {
+                        canvas.drawCircle(cx, cy, rad, thinRingPaint)
+                    }
+                }
+            }
+
+            // Legacy single highlight point fallback
             s.highlightPoint?.let { pt ->
                 val cx = pt.x * w
                 val cy = pt.y * h
                 val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
-                    strokeWidth = 10f
-                    color = Color.parseColor("#FF10B981")
+                    strokeWidth = 9.5f
+                    color = Color.parseColor("#FF00FF18")
                 }
-                val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.FILL
-                    color = Color.parseColor("#4410B981")
-                }
-                canvas.drawCircle(cx, cy, w * 0.085f, fillPaint)
                 canvas.drawCircle(cx, cy, w * 0.085f, ringPaint)
             }
 
