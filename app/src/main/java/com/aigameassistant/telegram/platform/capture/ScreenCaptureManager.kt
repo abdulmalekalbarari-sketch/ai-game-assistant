@@ -30,13 +30,14 @@ data class CaptureStatus(
  */
 data class MemoryXRayState(
     val active: Boolean = false,
-    val boardRegion: NormalizedRect = NormalizedRect(0.080f, 0.190f, 0.918f, 0.835f),
+    val boardRegion: NormalizedRect = NormalizedRect(0.069f, 0.188f, 0.932f, 0.858f),
     val columns: Int = 5,
     val rows: Int = 6,
     /** slotIndex -> miniature Bitmap of the card's real face when it was revealed */
     val hiddenCardThumbnails: Map<Int, Bitmap> = emptyMap(),
     /** slotIndex -> optional pair highlight color ARGB if matched */
-    val pairBadgeColors: Map<Int, Int> = emptyMap()
+    val pairBadgeColors: Map<Int, Int> = emptyMap(),
+    val highlightPoint: com.aigameassistant.telegram.domain.model.NormalizedPoint? = null
 )
 
 /**

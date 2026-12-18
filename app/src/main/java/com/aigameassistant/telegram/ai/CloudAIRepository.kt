@@ -2,7 +2,6 @@ package com.aigameassistant.telegram.ai
 
 import android.graphics.Bitmap
 import android.util.Base64
-import com.aigameassistant.telegram.domain.model.NormalizedPoint
 import com.aigameassistant.telegram.domain.model.TouchAction
 import com.aigameassistant.telegram.vision.FrameData
 import kotlinx.coroutines.Dispatchers
@@ -31,27 +30,35 @@ data class CloudMoveDecision(
 )
 
 /**
- * Direct Gemini Vision REST client with automatic model fallback (gemini-2.0-flash -> gemini-2.5-flash),
- * clear Arabic diagnostics (key / VPN / quota), and live connection test for Settings.
+ * Direct Gemini Vision REST client that discovers and tries ALL available Gemini models
+ * across both v1beta and v1 endpoints until one succeeds, caching the working endpoint.
  * Security: API key is entered by the user at runtime in Settings and stored locally on device only.
  */
 class CloudAIRepository {
+
+    private data class ModelEndpoint(val apiVersion: String, val modelName: String)
+
+    @Volatile
+    private var cachedEndpoint: ModelEndpoint? = null
 
     suspend fun testConnection(apiKey: String?): CloudAIResponse = withContext(Dispatchers.IO) {
         val key = apiKey?.trim().orEmpty()
         if (key.isBlank()) {
             return@withContext CloudAIResponse(false, "", "يرجى لصق مفتاح Gemini API أولاً ثم الضغط على حفظ.")
         }
-        val resp = callGeminiWithFallback(
+        cachedEndpoint = null
+        val resp = callGeminiExhaustive(
             apiKey = key,
             prompt = "أجب بكلمة واحدة فقط: متصل",
             base64Image = null,
             mimeType = "image/jpeg"
         )
         if (resp.success) {
-            CloudAIResponse(true, "✅ الاتصال ناجح! مفتاح Gemini يعمل وجاهز للعب.")
+            val ep = cachedEndpoint
+            val label = if (ep != null) "${ep.modelName} (${ep.apiVersion})" else "Gemini"
+            CloudAIResponse(true, "✅ الاتصال ناجح! يعمل عبر: $label")
         } else {
-            CloudAIResponse(false, "", resp.error ?: "فشل الاتصال — جرّب تشغيل VPN أو تأكد من المفتاح.")
+            CloudAIResponse(false, "", resp.error ?: "فشل الاتصال — تحقق من المفتاح أو الإنترنت.")
         }
     }
 
@@ -84,7 +91,7 @@ class CloudAIRepository {
                 }
             """.trimIndent()
 
-            val resp = callGeminiWithFallback(key, prompt, base64Jpeg, "image/jpeg")
+            val resp = callGeminiExhaustive(key, prompt, base64Jpeg, "image/jpeg")
             if (!resp.success) {
                 return@withContext CloudMoveDecision(
                     success = false,
@@ -142,30 +149,126 @@ class CloudAIRepository {
         if (!cloudEnabled) return@withContext CloudAIResponse(false, "", "الذكاء السحابي معطل في الإعدادات.")
         if (!explicitUserConsent) return@withContext CloudAIResponse(false, "", "مطلوب موافقة المستخدم.")
         if (apiKey.isNullOrBlank()) return@withContext CloudAIResponse(false, "", "لم يتم حفظ مفتاح Gemini API.")
-        callGeminiWithFallback(apiKey.trim(), prompt, croppedBase64Png, "image/png")
+        callGeminiExhaustive(apiKey.trim(), prompt, croppedBase64Png, "image/png")
     }
 
-    private fun callGeminiWithFallback(
+    private fun callGeminiExhaustive(
         apiKey: String,
         prompt: String,
         base64Image: String?,
         mimeType: String
     ): CloudAIResponse {
-        val models = listOf("gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash")
-        var lastError = "فشل الاتصال بـ Gemini"
-        for (model in models) {
-            val res = callSingleModel(model, apiKey, prompt, base64Image, mimeType)
+        // 1. Try cached working endpoint first
+        cachedEndpoint?.let { ep ->
+            val res = callSingleModel(ep.apiVersion, ep.modelName, apiKey, prompt, base64Image, mimeType)
             if (res.success) return res
-            lastError = res.error ?: lastError
-            // Retry next model only if 404 (model not available on this key/version)
-            if (!lastError.contains("404")) {
+            if (res.error?.contains("401") == true || res.error?.contains("403") == true || res.error?.contains("VPN") == true) {
                 return res
             }
+            cachedEndpoint = null
+        }
+
+        // 2. Discover ALL live models from both v1beta and v1
+        val candidates = LinkedHashSet<ModelEndpoint>()
+        discoverAvailableModels("v1beta", apiKey).forEach { candidates.add(ModelEndpoint("v1beta", it)) }
+        discoverAvailableModels("v1", apiKey).forEach { candidates.add(ModelEndpoint("v1", it)) }
+
+        // 3. Always append comprehensive fallback list across v1beta and v1 in case discovery was restricted
+        val fallbacks = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-pro",
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-flash-latest",
+            "gemini-pro-latest",
+            "gemini-1.5-flash",
+            "gemini-1.5-flash-latest",
+            "gemini-1.5-pro"
+        )
+        for (m in fallbacks) {
+            candidates.add(ModelEndpoint("v1beta", m))
+            candidates.add(ModelEndpoint("v1", m))
+        }
+
+        var lastError = "لم يتم العثور على نموذج Gemini متاح لهذا المفتاح"
+        for (ep in candidates) {
+            val res = callSingleModel(ep.apiVersion, ep.modelName, apiKey, prompt, base64Image, mimeType)
+            if (res.success) {
+                cachedEndpoint = ep
+                return res
+            }
+            lastError = res.error ?: lastError
+            // Stop immediately ONLY on invalid key (401/403), geo-block, or offline network
+            if (lastError.contains("401") ||
+                lastError.contains("403") ||
+                lastError.contains("محجوبة جغرافياً") ||
+                lastError.contains("لا يوجد اتصال")
+            ) {
+                return res
+            }
+            // Otherwise (404, 429 quota on one model, or model-specific 400) keep trying EVERY next model!
         }
         return CloudAIResponse(false, "", lastError)
     }
 
+    private fun discoverAvailableModels(apiVersion: String, apiKey: String): List<String> {
+        return try {
+            val url = URL("https://generativelanguage.googleapis.com/$apiVersion/models?key=$apiKey")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 10_000
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+            if (code !in 200..299) return emptyList()
+
+            val json = JSONObject(body)
+            val arr = json.optJSONArray("models") ?: return emptyList()
+            val flashPreferred = ArrayList<String>()
+            val otherGemini = ArrayList<String>()
+
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                val shortName = m.optString("name", "").removePrefix("models/")
+                val lower = shortName.lowercase()
+                if (!lower.startsWith("gemini-")) continue
+                if (lower.contains("embedding") || lower.contains("tts") || lower.contains("image") ||
+                    lower.contains("audio") || lower.contains("robotics") || lower.contains("computer-use")
+                ) continue
+
+                val methods = m.optJSONArray("supportedGenerationMethods")
+                var supportsGenerate = false
+                if (methods != null) {
+                    for (j in 0 until methods.length()) {
+                        if (methods.optString(j) == "generateContent") {
+                            supportsGenerate = true
+                            break
+                        }
+                    }
+                }
+                if (!supportsGenerate) continue
+
+                if (lower.contains("flash")) flashPreferred.add(shortName) else otherGemini.add(shortName)
+            }
+            flashPreferred.sortWith(
+                compareBy<String>(
+                    { it.contains("lite") },
+                    { it.contains("preview") || it.contains("exp") },
+                    { !it.contains("2.5") && !it.contains("3") }
+                )
+            )
+            flashPreferred + otherGemini
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
     private fun callSingleModel(
+        apiVersion: String,
         model: String,
         apiKey: String,
         prompt: String,
@@ -174,12 +277,12 @@ class CloudAIRepository {
     ): CloudAIResponse {
         return try {
             val endpoint = URL(
-                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+                "https://generativelanguage.googleapis.com/$apiVersion/models/$model:generateContent?key=$apiKey"
             )
             val conn = (endpoint.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 10_000
-                readTimeout = 20_000
+                connectTimeout = 9_000
+                readTimeout = 18_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
@@ -214,12 +317,12 @@ class CloudAIRepository {
                     400 -> if (body.contains("location", ignoreCase = true) || body.contains("country", ignoreCase = true)) {
                         "الخدمة محجوبة جغرافياً — شغّل VPN وحاول مجدداً (400)"
                     } else {
-                        "المفتاح غير صحيح أو الطلب مرفوض (400)"
+                        "طلب مرفوض ($model - 400)"
                     }
                     401, 403 -> "المفتاح مرفوض أو غير مصرح به (403) — تحقق من المفتاح أو شغّل VPN"
-                    404 -> "النموذج غير متاح (404)"
-                    429 -> "تم تجاوز الحد المجاني مؤقتاً — انتظر دقيقة (429)"
-                    else -> "خطأ من خادم Gemini (HTTP $code)"
+                    404 -> "النموذج غير متاح ($model - 404)"
+                    429 -> "تم تجاوز الحد المجاني مؤقتاً ($model - 429)"
+                    else -> "خطأ من خادم Gemini ($model - HTTP $code)"
                 }
                 return CloudAIResponse(false, "", friendly)
             }

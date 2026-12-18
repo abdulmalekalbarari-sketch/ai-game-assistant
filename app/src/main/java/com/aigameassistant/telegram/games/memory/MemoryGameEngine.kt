@@ -83,7 +83,7 @@ class MemoryGameEngine(
 
     override val defaultCalibration: CalibrationProfile = CalibrationProfile(
         gameId = GameId.MEMORY,
-        boardRegion = NormalizedRect(0.080f, 0.190f, 0.918f, 0.835f),
+        boardRegion = NormalizedRect(0.069f, 0.188f, 0.932f, 0.858f),
         timerRegion = NormalizedRect(0.35f, 0.12f, 0.65f, 0.18f),
         scoreRegion = NormalizedRect(0.05f, 0.06f, 0.95f, 0.12f),
         gridColumns = COLUMNS,
@@ -114,6 +114,7 @@ class MemoryGameEngine(
     private var lastRevealedPair: Pair<Int, Int>? = null
     private var lastHighlightedTargets: List<Int> = emptyList()
     private val revealedThumbnails = mutableMapOf<Int, Bitmap>()
+    private val thumbnailWhiteScores = mutableMapOf<Int, Float>()
     var xRayVisualOnlyMode: Boolean = true
 
     override fun resetState() {
@@ -137,6 +138,7 @@ class MemoryGameEngine(
         lastRevealedPair = null
         lastHighlightedTargets = emptyList()
         revealedThumbnails.clear()
+        thumbnailWhiteScores.clear()
         ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
     }
 
@@ -286,6 +288,7 @@ class MemoryGameEngine(
                 if (emptySlotReference == null) emptySlotReference = sig
                 slots[idx] = existing.copy(status = CardSlotStatus.COLLECTED, lastSignature = sig)
                 revealedThumbnails.remove(idx)
+                thumbnailWhiteScores.remove(idx)
                 continue
             }
 
@@ -293,6 +296,7 @@ class MemoryGameEngine(
             if (emptySlotReference != null && simToEmpty >= 0.90f && sig.luminanceStdDev < 12f) {
                 slots[idx] = existing.copy(status = CardSlotStatus.COLLECTED, lastSignature = sig)
                 revealedThumbnails.remove(idx)
+                thumbnailWhiteScores.remove(idx)
                 continue
             }
 
@@ -316,9 +320,13 @@ class MemoryGameEngine(
                     seenCount = existing.seenCount + 1
                 )
                 currentlyRevealed.add(idx)
-                if (simToBack < 0.78f && !revealedThumbnails.containsKey(idx)) {
+                val whiteRatio = computeCardWhiteRatio(frame, calibration.boardRegion, idx)
+                val prevWhite = thumbnailWhiteScores[idx] ?: 0f
+                // Only capture when card is FULLY open & flat (bright white face >= 36%), never mid-flip!
+                if (whiteRatio >= 0.36f && whiteRatio > prevWhite + 0.02f) {
                     cropCardThumbnail(frame, calibration.boardRegion, idx)?.let { bmp ->
                         revealedThumbnails[idx] = bmp
+                        thumbnailWhiteScores[idx] = whiteRatio
                     }
                 }
             }
@@ -676,10 +684,10 @@ class MemoryGameEngine(
             val row = slotIdx / COLUMNS
             val cellW = board.width / COLUMNS
             val cellH = board.height / ROWS
-            val left = ((board.left + (col + 0.14f) * cellW) * frame.width).toInt().coerceIn(0, frame.width - 2)
-            val top = ((board.top + (row + 0.14f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 2)
-            val right = ((board.left + (col + 0.86f) * cellW) * frame.width).toInt().coerceIn(left + 1, frame.width)
-            val bottom = ((board.top + (row + 0.86f) * cellH) * frame.height).toInt().coerceIn(top + 1, frame.height)
+            val left = ((board.left + (col + 0.10f) * cellW) * frame.width).toInt().coerceIn(0, frame.width - 2)
+            val top = ((board.top + (row + 0.10f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 2)
+            val right = ((board.left + (col + 0.90f) * cellW) * frame.width).toInt().coerceIn(left + 1, frame.width)
+            val bottom = ((board.top + (row + 0.90f) * cellH) * frame.height).toInt().coerceIn(top + 1, frame.height)
             val cw = right - left
             val ch = bottom - top
             if (cw < 8 || ch < 8) return null
@@ -695,5 +703,33 @@ class MemoryGameEngine(
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun computeCardWhiteRatio(frame: FrameData, board: NormalizedRect, slotIdx: Int): Float {
+        val col = slotIdx % COLUMNS
+        val row = slotIdx / COLUMNS
+        val cellW = board.width / COLUMNS
+        val cellH = board.height / ROWS
+        val left = ((board.left + (col + 0.16f) * cellW) * frame.width).toInt().coerceIn(0, frame.width - 2)
+        val top = ((board.top + (row + 0.16f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 2)
+        val right = ((board.left + (col + 0.84f) * cellW) * frame.width).toInt().coerceIn(left + 1, frame.width)
+        val bottom = ((board.top + (row + 0.84f) * cellH) * frame.height).toInt().coerceIn(top + 1, frame.height)
+        var whiteCount = 0
+        var total = 0
+        var y = top
+        while (y < bottom) {
+            var x = left
+            while (x < right) {
+                val p = frame.pixelAt(x, y)
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                if (r > 205 && g > 205 && b > 205) whiteCount++
+                total++
+                x += 2
+            }
+            y += 2
+        }
+        return if (total > 0) whiteCount.toFloat() / total.toFloat() else 0f
     }
 }

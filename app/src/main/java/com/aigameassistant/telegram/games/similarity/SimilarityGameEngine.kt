@@ -12,6 +12,7 @@ import com.aigameassistant.telegram.domain.model.ScoredMove
 import com.aigameassistant.telegram.domain.model.TouchAction
 import com.aigameassistant.telegram.domain.model.TurnOwner
 import com.aigameassistant.telegram.domain.plugin.GamePlugin
+import com.aigameassistant.telegram.platform.capture.MemoryXRayState
 import com.aigameassistant.telegram.platform.capture.ScreenCaptureManager
 import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.FrameData
@@ -273,7 +274,11 @@ class SimilarityGameEngine(
         bestMatchConfidence = bestSim
 
         if (confident && bestTarget != null) {
-            ScreenCaptureManager.updateFloatingStatus("⚡ تم كشف التشابه (${(bestSim * 100).toInt()}%) — نقر فوري!")
+            ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = true, highlightPoint = bestTarget))
+            ScreenCaptureManager.updateFloatingStatus("⚡ التشابه (${(bestSim * 100).toInt()}%) — محدد بالأخضر!")
+        } else {
+            ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
+            ScreenCaptureManager.updateFloatingStatus("🔍 التشابه: فحص (${topIcons.size} فوق / ${botIcons.size} تحت)...")
         }
 
         return GameState(

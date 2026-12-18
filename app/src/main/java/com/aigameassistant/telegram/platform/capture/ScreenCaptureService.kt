@@ -351,7 +351,8 @@ class ScreenCaptureService : Service() {
             layoutType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
 
@@ -639,17 +640,36 @@ class ScreenCaptureService : Service() {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val s = state
-            if (!s.active || s.hiddenCardThumbnails.isEmpty()) return
+            if (!s.active) return
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
+
+            // 1. Draw glowing green target ring if Similarity (or another game) found a match point
+            s.highlightPoint?.let { pt ->
+                val cx = pt.x * w
+                val cy = pt.y * h
+                val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 10f
+                    color = Color.parseColor("#FF10B981")
+                }
+                val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                    color = Color.parseColor("#4410B981")
+                }
+                canvas.drawCircle(cx, cy, w * 0.085f, fillPaint)
+                canvas.drawCircle(cx, cy, w * 0.085f, ringPaint)
+            }
+
+            if (s.hiddenCardThumbnails.isEmpty()) return
 
             val boardLeft = s.boardRegion.left * w
             val boardTop = s.boardRegion.top * h
             val cellW = (s.boardRegion.width * w) / s.columns
             val cellH = (s.boardRegion.height * h) / s.rows
-            val padX = cellW * 0.14f
-            val padY = cellH * 0.14f
+            val padX = cellW * 0.11f
+            val padY = cellH * 0.10f
 
             for ((slotIdx, bmp) in s.hiddenCardThumbnails) {
                 if (bmp.isRecycled) continue
@@ -664,10 +684,10 @@ class ScreenCaptureService : Service() {
                 val dstRect = RectF(left, top, right, bottom)
                 val srcRect = Rect(0, 0, bmp.width, bmp.height)
 
-                canvas.drawRoundRect(dstRect, 14f, 14f, bgPaint)
+                canvas.drawRoundRect(dstRect, 16f, 16f, bgPaint)
                 canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
                 borderPaint.color = s.pairBadgeColors[slotIdx] ?: Color.parseColor("#EE38BDF8")
-                canvas.drawRoundRect(dstRect, 14f, 14f, borderPaint)
+                canvas.drawRoundRect(dstRect, 16f, 16f, borderPaint)
             }
         }
     }
