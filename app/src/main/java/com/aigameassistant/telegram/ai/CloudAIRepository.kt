@@ -12,7 +12,9 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 
 data class CloudAIResponse(
     val success: Boolean,
@@ -29,10 +31,29 @@ data class CloudMoveDecision(
 )
 
 /**
- * Direct Gemini Vision REST client for turn-based board/card games (Chess, Connect Four, Square, UNO, Baloot, etc.).
- * Security: API key is entered by the user at runtime in Settings and stored locally on device only — zero hardcoded keys.
+ * Direct Gemini Vision REST client with automatic model fallback (gemini-2.0-flash -> gemini-2.5-flash),
+ * clear Arabic diagnostics (key / VPN / quota), and live connection test for Settings.
+ * Security: API key is entered by the user at runtime in Settings and stored locally on device only.
  */
 class CloudAIRepository {
+
+    suspend fun testConnection(apiKey: String?): CloudAIResponse = withContext(Dispatchers.IO) {
+        val key = apiKey?.trim().orEmpty()
+        if (key.isBlank()) {
+            return@withContext CloudAIResponse(false, "", "يرجى لصق مفتاح Gemini API أولاً ثم الضغط على حفظ.")
+        }
+        val resp = callGeminiWithFallback(
+            apiKey = key,
+            prompt = "أجب بكلمة واحدة فقط: متصل",
+            base64Image = null,
+            mimeType = "image/jpeg"
+        )
+        if (resp.success) {
+            CloudAIResponse(true, "✅ الاتصال ناجح! مفتاح Gemini يعمل وجاهز للعب.")
+        } else {
+            CloudAIResponse(false, "", resp.error ?: "فشل الاتصال — جرّب تشغيل VPN أو تأكد من المفتاح.")
+        }
+    }
 
     suspend fun analyzeGameScreenshot(
         apiKey: String?,
@@ -44,7 +65,7 @@ class CloudAIRepository {
         if (key.isBlank()) {
             return@withContext CloudMoveDecision(
                 success = false,
-                labelAr = "أدخل مفتاح Gemini API في الإعدادات أولاً",
+                labelAr = "أدخل مفتاح Gemini في الإعدادات أولاً",
                 reasonAr = "لا يوجد مفتاح API محفوظ",
                 error = "Missing API key"
             )
@@ -53,31 +74,21 @@ class CloudAIRepository {
         try {
             val base64Jpeg = encodeFrameToBase64Jpeg(frame)
             val prompt = """
-                You are an expert game-playing assistant looking at a mobile screenshot of the game "$gameNameEn" ($gameNameAr).
-                Analyze the current board carefully and pick the SINGLE BEST legal move right now.
-                Coordinates are normalized from 0.0 (left/top) to 1.0 (right/bottom) of the image.
-                Respond ONLY with valid JSON (no markdown fences, no extra text):
+                أنت مستشار ألعاب خبير تشاهد لقطة شاشة من لعبة "$gameNameAr" ($gameNameEn) على الهاتف.
+                اقرأ اللوحة بدقة وأعطِ اللاعب أفضل حركة واحدة فقط ليلعبها الآن بوضوح شديد وبالعربية المختصرة.
+                أجب بصيغة JSON فقط بدون أي نص إضافي:
                 {
-                  "action": "tap" | "double_tap_move" | "swipe" | "advice",
-                  "x": 0.50,
-                  "y": 0.50,
-                  "endX": 0.50,
-                  "endY": 0.50,
-                  "labelAr": "وصف قصير جداً بالعربية للحركة (أقل من 6 كلمات)",
-                  "reasonAr": "سبب مختصر بالعربية"
+                  "action": "advice",
+                  "labelAr": "الحركة الأفضل بوضوح (مثال: حرك الحصان من g1 إلى f3 أو العب في العمود 4)",
+                  "reasonAr": "سبب قصير جداً"
                 }
-                Rules:
-                - For Connect Four / Square / Chips / Numbers / Similarity / UNO / Ludo: use "tap" at exact target (x, y).
-                - For Chess: use "double_tap_move" with source square (x, y) and destination square (endX, endY).
-                - For Soccer / Snowball: use "swipe" from (x, y) to (endX, endY).
-                - For Billiards or if it's not the player's turn: use "advice" and give concise Arabic advice in labelAr.
             """.trimIndent()
 
-            val resp = callGemini(key, prompt, base64Jpeg, "image/jpeg")
+            val resp = callGeminiWithFallback(key, prompt, base64Jpeg, "image/jpeg")
             if (!resp.success) {
                 return@withContext CloudMoveDecision(
                     success = false,
-                    labelAr = "فشل الاتصال بـ Gemini",
+                    labelAr = resp.error ?: "تعذّر الاتصال بـ Gemini",
                     reasonAr = resp.error ?: "خطأ في الشبكة",
                     error = resp.error
                 )
@@ -91,59 +102,30 @@ class CloudAIRepository {
             val startBrace = raw.indexOf('{')
             val endBrace = raw.lastIndexOf('}')
             if (startBrace < 0 || endBrace <= startBrace) {
+                val cleanText = raw.replace("\n", " ").take(110)
                 return@withContext CloudMoveDecision(
                     success = true,
-                    labelAr = raw.take(45),
-                    reasonAr = raw,
+                    labelAr = cleanText.ifBlank { "لم يظهر اقتراح واضح — حاول مجدداً" },
+                    reasonAr = cleanText,
                     action = null
                 )
             }
 
             val obj = JSONObject(raw.substring(startBrace, endBrace + 1))
-            val actionType = obj.optString("action", "advice").lowercase()
-            val x = obj.optDouble("x", 0.5).toFloat().coerceIn(0.03f, 0.97f)
-            val y = obj.optDouble("y", 0.5).toFloat().coerceIn(0.08f, 0.95f)
-            val endX = obj.optDouble("endX", x.toDouble()).toFloat().coerceIn(0.03f, 0.97f)
-            val endY = obj.optDouble("endY", y.toDouble()).toFloat().coerceIn(0.08f, 0.95f)
             val labelAr = obj.optString("labelAr", "حركة مقترحة من Gemini")
             val reasonAr = obj.optString("reasonAr", "")
-
-            val touchAction: TouchAction? = when (actionType) {
-                "tap" -> TouchAction.Tap(
-                    target = NormalizedPoint(x, y),
-                    holdDurationMs = 45L,
-                    descriptionAr = labelAr,
-                    descriptionEn = "Gemini tap"
-                )
-                "double_tap_move" -> TouchAction.Sequence(
-                    steps = listOf(
-                        TouchAction.Tap(NormalizedPoint(x, y), 45L, "اختيار القطعة", "Select source"),
-                        TouchAction.Tap(NormalizedPoint(endX, endY), 45L, "نقل للهدف", "Tap destination")
-                    ),
-                    delayBetweenStepsMs = 260L,
-                    descriptionAr = labelAr,
-                    descriptionEn = "Gemini two-tap move"
-                )
-                "swipe" -> TouchAction.Swipe(
-                    start = NormalizedPoint(x, y),
-                    end = NormalizedPoint(endX, endY),
-                    durationMs = 260L,
-                    descriptionAr = labelAr,
-                    descriptionEn = "Gemini swipe"
-                )
-                else -> null
-            }
+            val combined = if (reasonAr.isNotBlank() && reasonAr != labelAr) "$labelAr — $reasonAr" else labelAr
 
             CloudMoveDecision(
                 success = true,
-                labelAr = labelAr,
+                labelAr = combined.take(140),
                 reasonAr = reasonAr,
-                action = touchAction
+                action = null
             )
         } catch (t: Throwable) {
             CloudMoveDecision(
                 success = false,
-                labelAr = "خطأ أثناء التحليل السحابي",
+                labelAr = "خطأ أثناء التحليل: ${t.localizedMessage ?: "تحقق من الإنترنت"}",
                 reasonAr = t.localizedMessage ?: "خطأ غير متوقع",
                 error = t.localizedMessage
             )
@@ -157,13 +139,34 @@ class CloudAIRepository {
         prompt: String,
         croppedBase64Png: String? = null
     ): CloudAIResponse = withContext(Dispatchers.IO) {
-        if (!cloudEnabled) return@withContext CloudAIResponse(false, "", "Cloud AI is disabled in Settings.")
-        if (!explicitUserConsent) return@withContext CloudAIResponse(false, "", "Explicit user consent is required.")
-        if (apiKey.isNullOrBlank()) return@withContext CloudAIResponse(false, "", "No Gemini API key configured.")
-        callGemini(apiKey.trim(), prompt, croppedBase64Png, "image/png")
+        if (!cloudEnabled) return@withContext CloudAIResponse(false, "", "الذكاء السحابي معطل في الإعدادات.")
+        if (!explicitUserConsent) return@withContext CloudAIResponse(false, "", "مطلوب موافقة المستخدم.")
+        if (apiKey.isNullOrBlank()) return@withContext CloudAIResponse(false, "", "لم يتم حفظ مفتاح Gemini API.")
+        callGeminiWithFallback(apiKey.trim(), prompt, croppedBase64Png, "image/png")
     }
 
-    private fun callGemini(
+    private fun callGeminiWithFallback(
+        apiKey: String,
+        prompt: String,
+        base64Image: String?,
+        mimeType: String
+    ): CloudAIResponse {
+        val models = listOf("gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash")
+        var lastError = "فشل الاتصال بـ Gemini"
+        for (model in models) {
+            val res = callSingleModel(model, apiKey, prompt, base64Image, mimeType)
+            if (res.success) return res
+            lastError = res.error ?: lastError
+            // Retry next model only if 404 (model not available on this key/version)
+            if (!lastError.contains("404")) {
+                return res
+            }
+        }
+        return CloudAIResponse(false, "", lastError)
+    }
+
+    private fun callSingleModel(
+        model: String,
         apiKey: String,
         prompt: String,
         base64Image: String?,
@@ -171,7 +174,7 @@ class CloudAIRepository {
     ): CloudAIResponse {
         return try {
             val endpoint = URL(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey"
+                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
             )
             val conn = (endpoint.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -207,7 +210,18 @@ class CloudAIRepository {
             conn.disconnect()
 
             if (code !in 200..299) {
-                return CloudAIResponse(false, "", "HTTP $code")
+                val friendly = when (code) {
+                    400 -> if (body.contains("location", ignoreCase = true) || body.contains("country", ignoreCase = true)) {
+                        "الخدمة محجوبة جغرافياً — شغّل VPN وحاول مجدداً (400)"
+                    } else {
+                        "المفتاح غير صحيح أو الطلب مرفوض (400)"
+                    }
+                    401, 403 -> "المفتاح مرفوض أو غير مصرح به (403) — تحقق من المفتاح أو شغّل VPN"
+                    404 -> "النموذج غير متاح (404)"
+                    429 -> "تم تجاوز الحد المجاني مؤقتاً — انتظر دقيقة (429)"
+                    else -> "خطأ من خادم Gemini (HTTP $code)"
+                }
+                return CloudAIResponse(false, "", friendly)
             }
 
             val json = JSONObject(body)
@@ -220,15 +234,19 @@ class CloudAIRepository {
                 .orEmpty()
 
             CloudAIResponse(success = true, text = text)
+        } catch (_: UnknownHostException) {
+            CloudAIResponse(false, "", "لا يوجد اتصال بالإنترنت أو الخادم محجوب — شغّل VPN")
+        } catch (_: SocketTimeoutException) {
+            CloudAIResponse(false, "", "انتهت مهلة الاتصال — الإنترنت بطيء أو يحتاج VPN")
         } catch (t: Throwable) {
-            CloudAIResponse(false, "", t.localizedMessage ?: "Network error")
+            CloudAIResponse(false, "", "خطأ شبكة: ${t.localizedMessage ?: "جرّب تشغيل VPN"}")
         }
     }
 
     private fun encodeFrameToBase64Jpeg(frame: FrameData): String {
         val bmp = Bitmap.createBitmap(frame.pixels, frame.width, frame.height, Bitmap.Config.ARGB_8888)
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 72, out)
+        bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
         bmp.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }

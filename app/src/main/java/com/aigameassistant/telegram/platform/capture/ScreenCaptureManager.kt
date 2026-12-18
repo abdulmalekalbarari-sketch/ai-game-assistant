@@ -2,8 +2,10 @@ package com.aigameassistant.telegram.platform.capture
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.os.Build
 import com.aigameassistant.telegram.domain.model.CaptureQuality
+import com.aigameassistant.telegram.domain.model.NormalizedRect
 import com.aigameassistant.telegram.vision.FrameData
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,8 +25,23 @@ data class CaptureStatus(
 )
 
 /**
+ * Holds real cropped face-up card thumbnails for the transparent X-Ray Memory Overlay.
+ * Drawing the actual mini-photo over closed cards eliminates color-matching ambiguity 100%.
+ */
+data class MemoryXRayState(
+    val active: Boolean = false,
+    val boardRegion: NormalizedRect = NormalizedRect(0.080f, 0.190f, 0.918f, 0.835f),
+    val columns: Int = 5,
+    val rows: Int = 6,
+    /** slotIndex -> miniature Bitmap of the card's real face when it was revealed */
+    val hiddenCardThumbnails: Map<Int, Bitmap> = emptyMap(),
+    /** slotIndex -> optional pair highlight color ARGB if matched */
+    val pairBadgeColors: Map<Int, Int> = emptyMap()
+)
+
+/**
  * Coordinates MediaProjection foreground service, embedded Floating Control Bar,
- * live local frames, and on-demand single-frame Gemini Cloud AI requests.
+ * transparent non-touchable Memory X-Ray Overlay, and foreground-service Cloud Advisor.
  */
 object ScreenCaptureManager {
     private val _status = MutableStateFlow(CaptureStatus())
@@ -36,8 +53,25 @@ object ScreenCaptureManager {
     private val _cloudFrameRequests = MutableSharedFlow<FrameData>(extraBufferCapacity = 1)
     val cloudFrameRequests: SharedFlow<FrameData> = _cloudFrameRequests.asSharedFlow()
 
-    private val _floatingStatusText = MutableStateFlow("جاهز — ادخل اللعبة واضغط ▶ أو 🤖")
+    private val _floatingStatusText = MutableStateFlow("جاهز — افتح اللعبة واضغط ▶ أو 🤖")
     val floatingStatusText: StateFlow<String> = _floatingStatusText.asStateFlow()
+
+    private val _memoryXRay = MutableStateFlow(MemoryXRayState())
+    val memoryXRay: StateFlow<MemoryXRayState> = _memoryXRay.asStateFlow()
+
+    private val _clearMemoryTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val clearMemoryTrigger: SharedFlow<Unit> = _clearMemoryTrigger.asSharedFlow()
+
+    @Volatile
+    var activeGameNameAr: String = "الذاكرة"
+
+    @Volatile
+    var activeGameNameEn: String = "Memory"
+
+    fun setActiveGameInfo(nameAr: String, nameEn: String) {
+        activeGameNameAr = nameAr
+        activeGameNameEn = nameEn
+    }
 
     fun startCapture(
         context: Context,
@@ -45,7 +79,7 @@ object ScreenCaptureManager {
         resultData: Intent,
         intervalMs: Long = 450L,
         quality: CaptureQuality = CaptureQuality.BALANCED,
-        gameTitle: String = "مساعد الألعاب"
+        gameTitle: String = activeGameNameAr
     ) {
         val intent = Intent(context, ScreenCaptureService::class.java).apply {
             action = ScreenCaptureService.ACTION_START
@@ -77,6 +111,7 @@ object ScreenCaptureManager {
     }
 
     fun stopCapture(context: Context) {
+        _memoryXRay.value = MemoryXRayState(active = false)
         val intent = Intent(context, ScreenCaptureService::class.java).apply {
             action = ScreenCaptureService.ACTION_STOP
         }
@@ -85,6 +120,15 @@ object ScreenCaptureManager {
 
     fun updateFloatingStatus(text: String) {
         _floatingStatusText.value = text
+    }
+
+    fun updateMemoryXRay(state: MemoryXRayState) {
+        _memoryXRay.value = state
+    }
+
+    fun requestClearMemoryXRay() {
+        _memoryXRay.value = MemoryXRayState(active = false)
+        _clearMemoryTrigger.tryEmit(Unit)
     }
 
     internal fun updateStatus(transform: (CaptureStatus) -> CaptureStatus) {

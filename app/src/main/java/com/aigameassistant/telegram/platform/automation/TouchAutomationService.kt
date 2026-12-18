@@ -24,7 +24,8 @@ data class TouchExecutionResult(
 
 /**
  * Authorized Android AccessibilityService for executing taps, swipes, long presses,
- * and action sequences via standard GestureDescription APIs (Android 7.0+ / Android 10 compatible).
+ * and 20-stroke dual-wave multi-touch bursts (2 waves x 10 simultaneous fingers = 20 taps in 18ms)
+ * via standard GestureDescription APIs (Android 7.0+ / Galaxy Note 9 Android 10 compatible).
  *
  * Privacy guarantee: canRetrieveWindowContent="false" in XML config — never reads Telegram chats.
  */
@@ -97,7 +98,7 @@ class TouchAutomationService : AccessibilityService() {
         val (w, h) = getCurrentScreenDimensions()
         val (px, py) = point.toPixel(w, h)
         val path = Path().apply { moveTo(px, py) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(12L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(10L))
         return dispatchAndAwait(GestureDescription.Builder().addStroke(stroke).build())
     }
 
@@ -108,13 +109,20 @@ class TouchAutomationService : AccessibilityService() {
     ): TouchExecutionResult {
         if (points.isEmpty()) return TouchExecutionResult(completed = true, message = "Empty multi-tap")
         val (w, h) = getCurrentScreenDimensions()
-        val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtMost(8)
-        val safeDuration = durationMs.coerceAtLeast(10L)
+        // Android GestureDescription allows up to 20 strokes; Galaxy Note 9 digitizer handles 10 simultaneous fingers.
+        // Packing 2 waves x 10 fingers delivers 20 taps inside ONE single 18ms gesture!
+        val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtMost(20)
+        val safeDuration = durationMs.coerceAtLeast(8L)
         val builder = GestureDescription.Builder()
         points.take(maxStrokes).forEachIndexed { idx, pt ->
             val (px, py) = pt.toPixel(w, h)
             val path = Path().apply { moveTo(px, py) }
-            val startTime = (idx * staggerMs).coerceAtLeast(0L)
+            val waveIndex = idx / 10
+            val startTime = if (staggerMs > 0L) {
+                (idx * staggerMs).coerceAtLeast(0L)
+            } else {
+                waveIndex * (safeDuration + 2L)
+            }
             builder.addStroke(GestureDescription.StrokeDescription(path, startTime, safeDuration))
         }
         return dispatchAndAwait(builder.build())

@@ -47,7 +47,8 @@ fun SettingsScreen(
     onIntervalChange: (Long) -> Unit,
     onTouchDelayChange: (Long) -> Unit,
     onCloudToggle: (Boolean) -> Unit,
-    onSaveApiKey: (String) -> Unit
+    onSaveApiKey: (String) -> Unit,
+    onTestApiKey: (String) -> Unit
 ) {
     val s = uiState.settings
     val isAr = s.language == AppLanguage.ARABIC
@@ -113,20 +114,41 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(10.dp))
-                GlassPrimaryButton(
-                    text = if (savedBanner) {
-                        if (isAr) "تم الحفظ بنجاح ✓" else "Saved ✓"
-                    } else {
-                        if (isAr) "حفظ المفتاح" else "Save API Key"
-                    },
-                    onClick = {
-                        onSaveApiKey(apiKeyInput)
-                        savedBanner = true
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    containerColor = EmeraldOk,
-                    contentColor = Color.White
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    GlassPrimaryButton(
+                        text = if (savedBanner) {
+                            if (isAr) "تم الحفظ ✓" else "Saved ✓"
+                        } else {
+                            if (isAr) "حفظ المفتاح" else "Save Key"
+                        },
+                        onClick = {
+                            onSaveApiKey(apiKeyInput)
+                            savedBanner = true
+                        },
+                        modifier = Modifier.weight(1f),
+                        containerColor = EmeraldOk,
+                        contentColor = Color.White
+                    )
+                    GlassOutlineButton(
+                        text = if (uiState.cloudTestLoading) {
+                            if (isAr) "جاري الفحص..." else "Testing..."
+                        } else {
+                            if (isAr) "اختبار الاتصال" else "Test Connection"
+                        },
+                        onClick = { onTestApiKey(apiKeyInput) },
+                        modifier = Modifier.weight(1f),
+                        borderColor = CyanGlow
+                    )
+                }
+                uiState.cloudTestResult?.let { msg ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (msg.startsWith("✅")) EmeraldOk else AmberWarn,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
 

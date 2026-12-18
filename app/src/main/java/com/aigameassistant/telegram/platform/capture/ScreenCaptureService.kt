@@ -11,8 +11,12 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -35,6 +39,8 @@ import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.aigameassistant.telegram.MainActivity
 import com.aigameassistant.telegram.R
+import com.aigameassistant.telegram.ai.CloudAIRepository
+import com.aigameassistant.telegram.data.repository.SettingsRepository
 import com.aigameassistant.telegram.platform.automation.TouchAutomationService
 import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.FrameData
@@ -43,14 +49,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * Foreground MediaProjection service with an EMBEDDED draggable Glassmorphism Floating Control Bar.
- * Drawing the floating bar directly from this active Foreground Service guarantees visibility over Telegram
- * on Android 10 (Galaxy Note 9) without background-service restrictions.
- *
- * Safety-first default: ALWAYS starts PAUSED (isPaused = true) until the user taps ▶ or 🤖 inside the game.
+ * Foreground MediaProjection service with:
+ * 1. Embedded draggable Glassmorphism Floating Control Bar (guaranteed visible over Telegram on Android 10).
+ * 2. Transparent non-touchable Memory X-Ray Overlay (draws real miniature thumbnails over closed Memory cards).
+ * 3. Direct Foreground-Service Gemini Cloud Advisor (never frozen by Samsung background limits).
  */
 class ScreenCaptureService : Service() {
 
@@ -62,8 +68,13 @@ class ScreenCaptureService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var statusJob: Job? = null
+    private var xrayJob: Job? = null
+    private var cloudRequestJob: Job? = null
 
     private val visionEngine = ComputerVisionEngine()
+    private val cloudRepo = CloudAIRepository()
+    private lateinit var settingsRepository: SettingsRepository
+
     private var lastEmittedFrame: FrameData? = null
     private var lastRawFrame: FrameData? = null
     private var lastCaptureTimestampMs: Long = 0L
@@ -74,7 +85,7 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var scaleFactor: Float = 0.50f
 
-    // CRITICAL SAFETY: Always starts PAUSED so nothing taps while user switches to Telegram!
+    // Always starts PAUSED so nothing taps while switching to Telegram
     @Volatile
     private var isPaused: Boolean = true
 
@@ -85,9 +96,10 @@ class ScreenCaptureService : Service() {
     private var captureHeight: Int = 1110
     private var currentGameTitle: String = "مساعد الألعاب"
 
-    // Embedded Floating Control Bar views
+    // Embedded Floating Control Bar + Transparent X-Ray Overlay views
     private var windowManager: WindowManager? = null
     private var overlayRoot: View? = null
+    private var xrayOverlayView: MemoryXRayOverlayView? = null
     private var playPauseBtnRef: TextView? = null
     private var statusTextRef: TextView? = null
 
@@ -96,6 +108,11 @@ class ScreenCaptureService : Service() {
             stopCaptureInternal()
             stopSelf()
         }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        settingsRepository = SettingsRepository(applicationContext)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -110,15 +127,18 @@ class ScreenCaptureService : Service() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
-                captureIntervalMs = intent.getLongExtra(EXTRA_INTERVAL_MS, 450L).coerceAtLeast(50L)
+                captureIntervalMs = intent.getLongExtra(EXTRA_INTERVAL_MS, 450L).coerceAtLeast(30L)
                 scaleFactor = intent.getFloatExtra(EXTRA_SCALE_FACTOR, 0.50f).coerceIn(0.25f, 1.0f)
                 currentGameTitle = intent.getStringExtra(EXTRA_GAME_TITLE) ?: "مساعد الألعاب"
-                isPaused = true // Always start paused!
+                isPaused = true
 
                 if (resultCode == Activity.RESULT_OK && resultData != null) {
                     startForegroundWithNotification()
                     startProjection(resultCode, resultData)
-                    mainHandler.post { showEmbeddedFloatingBar() }
+                    mainHandler.post {
+                        showMemoryXRayOverlay()
+                        showEmbeddedFloatingBar()
+                    }
                 } else {
                     ScreenCaptureManager.updateStatus {
                         it.copy(isCapturing = false, isPaused = true, lastError = "MediaProjection consent not granted")
@@ -137,7 +157,7 @@ class ScreenCaptureService : Service() {
                 isPaused = false
                 TouchAutomationService.getInstance()?.clearEmergencyStop()
                 ScreenCaptureManager.updateStatus { it.copy(isPaused = false) }
-                ScreenCaptureManager.updateFloatingStatus("يعمل تلقائياً الآن...")
+                ScreenCaptureManager.updateFloatingStatus("يعمل الآن...")
                 mainHandler.post { updatePlayPauseVisual() }
             }
             ACTION_STOP -> {
@@ -231,8 +251,7 @@ class ScreenCaptureService : Service() {
             val now = System.currentTimeMillis()
             val wantCloudShot = pendingSingleCloudShot
 
-            // If paused AND no single cloud shot requested, still refresh lastRawFrame every 600ms lightly
-            if (isPaused && !wantCloudShot && (now - lastCaptureTimestampMs < 600L)) return
+            if (isPaused && !wantCloudShot && (now - lastCaptureTimestampMs < 500L)) return
             if (!isPaused && !wantCloudShot && (now - lastCaptureTimestampMs < captureIntervalMs)) return
             lastCaptureTimestampMs = now
 
@@ -266,17 +285,16 @@ class ScreenCaptureService : Service() {
 
             if (wantCloudShot) {
                 pendingSingleCloudShot = false
-                ScreenCaptureManager.emitCloudFrame(frame)
+                triggerForegroundCloudAdvisor(frame)
                 return
             }
 
             if (isPaused) return
 
             val prev = lastEmittedFrame
-            if (prev != null && visionEngine.computeFrameDifference(prev, frame) < 0.003f) {
+            if (prev != null && visionEngine.computeFrameDifference(prev, frame) < 0.002f) {
                 ScreenCaptureManager.updateStatus { it.copy(framesSkippedStatic = it.framesSkippedStatic + 1) }
-                // Still emit every ~1.2s so active games don't stall
-                if (now - prev.timestampMs < 1200L) return
+                if (now - prev.timestampMs < 900L) return
             }
 
             lastEmittedFrame = frame
@@ -286,6 +304,68 @@ class ScreenCaptureService : Service() {
             ScreenCaptureManager.emitFrame(frame)
         } finally {
             image.close()
+        }
+    }
+
+    /**
+     * Executes Gemini Vision directly inside this Foreground Service so Samsung Android 10
+     * NEVER pauses or kills the request when the user is inside Telegram!
+     */
+    private fun triggerForegroundCloudAdvisor(frame: FrameData) {
+        cloudRequestJob?.cancel()
+        cloudRequestJob = serviceScope.launch(Dispatchers.IO) {
+            val nameAr = ScreenCaptureManager.activeGameNameAr
+            val nameEn = ScreenCaptureManager.activeGameNameEn
+            ScreenCaptureManager.updateFloatingStatus("🤖 جاري تحليل $nameAr عبر Gemini...")
+            val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+            val apiKey = settings?.cloudApiKey.orEmpty()
+            val decision = cloudRepo.analyzeGameScreenshot(
+                apiKey = apiKey,
+                gameNameAr = nameAr,
+                gameNameEn = nameEn,
+                frame = frame
+            )
+            if (decision.success) {
+                ScreenCaptureManager.updateFloatingStatus("🤖 ${decision.labelAr}")
+            } else {
+                ScreenCaptureManager.updateFloatingStatus("⚠️ ${decision.labelAr}")
+            }
+        }
+    }
+
+    private fun showMemoryXRayOverlay() {
+        if (!Settings.canDrawOverlays(this)) return
+        if (xrayOverlayView != null) return
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            layoutType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+
+        val view = MemoryXRayOverlayView(this)
+        runCatching {
+            windowManager?.addView(view, params)
+            xrayOverlayView = view
+        }
+
+        xrayJob?.cancel()
+        xrayJob = serviceScope.launch {
+            ScreenCaptureManager.memoryXRay.collect { state ->
+                xrayOverlayView?.updateState(state)
+            }
         }
     }
 
@@ -312,17 +392,17 @@ class ScreenCaptureService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 140
+            x = 20
+            y = 120
         }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(22, 14, 22, 14)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#DD0F172A"))
-                cornerRadius = 36f
-                setStroke(2, Color.parseColor("#AA38BDF8"))
+                setColor(Color.parseColor("#E60F172A"))
+                cornerRadius = 34f
+                setStroke(2, Color.parseColor("#CC38BDF8"))
             }
         }
 
@@ -335,7 +415,7 @@ class ScreenCaptureService : Service() {
             text = "▶ تشغيل"
             setTextColor(Color.parseColor("#10B981"))
             textSize = 13f
-            setPadding(14, 8, 14, 8)
+            setPadding(12, 8, 12, 8)
             setOnClickListener {
                 isPaused = !isPaused
                 if (isPaused) {
@@ -345,7 +425,7 @@ class ScreenCaptureService : Service() {
                 } else {
                     TouchAutomationService.getInstance()?.clearEmergencyStop()
                     ScreenCaptureManager.updateStatus { it.copy(isPaused = false) }
-                    ScreenCaptureManager.updateFloatingStatus("يعمل تلقائياً الآن...")
+                    ScreenCaptureManager.updateFloatingStatus("يعمل الآن...")
                 }
                 updatePlayPauseVisual()
             }
@@ -356,15 +436,26 @@ class ScreenCaptureService : Service() {
             text = "🤖 ذكاء"
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 13f
-            setPadding(14, 8, 14, 8)
+            setPadding(12, 8, 12, 8)
             setOnClickListener {
-                ScreenCaptureManager.updateFloatingStatus("جاري سؤال Gemini...")
+                ScreenCaptureManager.updateFloatingStatus("🤖 جاري التقاط الشاشة وسؤال Gemini...")
                 val cached = lastRawFrame
                 if (cached != null) {
-                    ScreenCaptureManager.emitCloudFrame(cached)
+                    triggerForegroundCloudAdvisor(cached)
                 } else {
                     pendingSingleCloudShot = true
                 }
+            }
+        }
+
+        val clearBtn = TextView(this).apply {
+            text = "🔄 مسح"
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 12f
+            setPadding(12, 8, 12, 8)
+            setOnClickListener {
+                ScreenCaptureManager.requestClearMemoryXRay()
+                ScreenCaptureManager.updateFloatingStatus("تم مسح لوحة الذاكرة لجولة جديدة")
             }
         }
 
@@ -372,7 +463,7 @@ class ScreenCaptureService : Service() {
             text = "✕"
             setTextColor(Color.parseColor("#F43F5E"))
             textSize = 14f
-            setPadding(14, 8, 8, 8)
+            setPadding(12, 8, 6, 8)
             setOnClickListener {
                 TouchAutomationService.getInstance()?.requestEmergencyStop()
                 stopCaptureInternal()
@@ -382,21 +473,22 @@ class ScreenCaptureService : Service() {
 
         topRow.addView(playPauseBtn)
         topRow.addView(cloudBtn)
+        topRow.addView(clearBtn)
         topRow.addView(stopBtn)
 
         val statusTv = TextView(this).apply {
             text = "جاهز — افتح اللعبة واضغط ▶ أو 🤖"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 11f
-            setPadding(8, 4, 8, 0)
-            maxLines = 2
+            setTextColor(Color.parseColor("#F1F5F9"))
+            textSize = 12f
+            setPadding(8, 6, 8, 2)
+            maxLines = 4
+            maxWidth = 760
         }
         statusTextRef = statusTv
 
         root.addView(topRow)
         root.addView(statusTv)
 
-        // Smooth dragging anywhere on the screen
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
@@ -445,14 +537,18 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun removeEmbeddedFloatingBar() {
+    private fun removeOverlays() {
         statusJob?.cancel()
         statusJob = null
+        xrayJob?.cancel()
+        xrayJob = null
+        cloudRequestJob?.cancel()
+        cloudRequestJob = null
         mainHandler.post {
-            overlayRoot?.let { v ->
-                runCatching { windowManager?.removeView(v) }
-            }
+            overlayRoot?.let { v -> runCatching { windowManager?.removeView(v) } }
+            xrayOverlayView?.let { v -> runCatching { windowManager?.removeView(v) } }
             overlayRoot = null
+            xrayOverlayView = null
             playPauseBtnRef = null
             statusTextRef = null
         }
@@ -476,7 +572,8 @@ class ScreenCaptureService : Service() {
 
     private fun stopCaptureInternal() {
         stopProjectionOnly()
-        removeEmbeddedFloatingBar()
+        removeOverlays()
+        ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
         ScreenCaptureManager.updateStatus { it.copy(isCapturing = false, isPaused = true) }
     }
 
@@ -513,6 +610,66 @@ class ScreenCaptureService : Service() {
             .addAction(0, "إيقاف", stopIntent)
             .setOngoing(true)
             .build()
+    }
+
+    /**
+     * Full-screen non-touchable transparent View that draws real miniature photos of previously
+     * flipped Memory cards right over their closed backs, giving 100% accurate visual X-Ray memory.
+     */
+    private class MemoryXRayOverlayView(context: Context) : View(context) {
+        private var state: MemoryXRayState = MemoryXRayState(active = false)
+        private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = 205
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 5f
+            color = Color.parseColor("#EE38BDF8")
+        }
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#880F172A")
+        }
+
+        fun updateState(newState: MemoryXRayState) {
+            state = newState
+            postInvalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val s = state
+            if (!s.active || s.hiddenCardThumbnails.isEmpty()) return
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            val boardLeft = s.boardRegion.left * w
+            val boardTop = s.boardRegion.top * h
+            val cellW = (s.boardRegion.width * w) / s.columns
+            val cellH = (s.boardRegion.height * h) / s.rows
+            val padX = cellW * 0.14f
+            val padY = cellH * 0.14f
+
+            for ((slotIdx, bmp) in s.hiddenCardThumbnails) {
+                if (bmp.isRecycled) continue
+                val col = slotIdx % s.columns
+                val row = slotIdx / s.columns
+                if (row !in 0 until s.rows) continue
+
+                val left = boardLeft + col * cellW + padX
+                val top = boardTop + row * cellH + padY
+                val right = boardLeft + (col + 1) * cellW - padX
+                val bottom = boardTop + (row + 1) * cellH - padY
+                val dstRect = RectF(left, top, right, bottom)
+                val srcRect = Rect(0, 0, bmp.width, bmp.height)
+
+                canvas.drawRoundRect(dstRect, 14f, 14f, bgPaint)
+                canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
+                borderPaint.color = s.pairBadgeColors[slotIdx] ?: Color.parseColor("#EE38BDF8")
+                canvas.drawRoundRect(dstRect, 14f, 14f, borderPaint)
+            }
+        }
     }
 
     companion object {

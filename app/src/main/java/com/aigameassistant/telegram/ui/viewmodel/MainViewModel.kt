@@ -46,6 +46,8 @@ data class MainUiState(
     val customProfiles: List<CustomGameProfile> = emptyList(),
     val discoveredZones: List<NormalizedRect> = emptyList(),
     val cloudExplanation: String? = null,
+    val cloudTestResult: String? = null,
+    val cloudTestLoading: Boolean = false,
     val statusMessageAr: String = "جاهز للتشغيل",
     val statusMessageEn: String = "Ready"
 )
@@ -106,6 +108,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCloudMoveForFrame(frame)
             }
         }
+        viewModelScope.launch {
+            ScreenCaptureManager.clearMemoryTrigger.collect {
+                container.memoryGameEngine.resetState()
+            }
+        }
     }
 
     private suspend fun onFrameReceived(frame: FrameData) {
@@ -150,6 +157,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectGame(gameId: GameId) {
         container.localAIEngine.resetSession(gameId)
+        val p = container.pluginManager.getPlugin(gameId)
+        ScreenCaptureManager.setActiveGameInfo(p?.nameAr ?: gameId.name, p?.nameEn ?: gameId.name)
+        if (gameId != com.aigameassistant.telegram.domain.model.GameId.MEMORY) {
+            ScreenCaptureManager.updateMemoryXRay(com.aigameassistant.telegram.platform.capture.MemoryXRayState(active = false))
+        }
         _uiState.update {
             it.copy(
                 selectedGameId = gameId,
@@ -305,6 +317,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             container.settingsRepository.updateSettings {
                 it.copy(cloudApiKey = apiKey.trim(), cloudAiEnabled = apiKey.isNotBlank(), cloudConsentGranted = true)
+            }
+            _uiState.update { it.copy(cloudTestResult = null) }
+        }
+    }
+
+    fun testCloudConnection(apiKey: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(cloudTestLoading = true, cloudTestResult = "جاري اختبار الاتصال بـ Gemini...") }
+            val trimmed = apiKey.trim()
+            if (trimmed.isNotBlank()) {
+                container.settingsRepository.updateSettings {
+                    it.copy(cloudApiKey = trimmed, cloudAiEnabled = true, cloudConsentGranted = true)
+                }
+            }
+            val res = container.cloudAIRepository.testConnection(trimmed)
+            _uiState.update {
+                it.copy(
+                    cloudTestLoading = false,
+                    cloudTestResult = if (res.success) res.text else "⚠️ ${res.error}"
+                )
             }
         }
     }

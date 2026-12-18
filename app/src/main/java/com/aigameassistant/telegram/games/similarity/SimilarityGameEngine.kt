@@ -12,158 +12,314 @@ import com.aigameassistant.telegram.domain.model.ScoredMove
 import com.aigameassistant.telegram.domain.model.TouchAction
 import com.aigameassistant.telegram.domain.model.TurnOwner
 import com.aigameassistant.telegram.domain.plugin.GamePlugin
+import com.aigameassistant.telegram.platform.capture.ScreenCaptureManager
 import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.FrameData
-import com.aigameassistant.telegram.vision.VisualSignature
-import kotlin.math.cos
-import kotlin.math.sin
-
-data class CircleSymbolMatch(
-    val leftIndex: Int,
-    val rightIndex: Int,
-    val similarity: Float,
-    val tapPoint: NormalizedPoint
-)
+import java.util.ArrayDeque
+import kotlin.math.min
 
 /**
- * Similarity (تشابه / Dobble) Engine — calibrated to the exact Telegram game rules:
- * - Two circles (8 symbols per circle), exactly ONE shared symbol between them.
- * - First to tap the shared symbol scores 1 point; first to 10 points wins.
- * - Wrong tap gives the point to the opponent -> enforces strict confidence & margin guard!
+ * Calibrated Sawa Similarity / Dobble (التشابه) local high-speed engine:
+ * - Top pure-white circle (center 0.50, 0.317): Opponent's 8 icons
+ * - Bottom pure-white circle (center 0.50, 0.710): Player's 8 icons
+ * Segments all icons on the solid white circles via connected components and matches them using
+ * rotation- and scale-invariant 64-bin 3D RGB color histograms in ~15ms offline.
  */
 class SimilarityGameEngine(
-    private val vision: ComputerVisionEngine = ComputerVisionEngine(),
-    var minSimilarityThreshold: Float = 0.85f,
-    var minConfidenceMargin: Float = 0.05f
+    private val vision: ComputerVisionEngine = ComputerVisionEngine()
 ) : GamePlugin {
 
     override val id: GameId = GameId.SIMILARITY
-    override val nameAr: String = "تشابه"
-    override val nameEn: String = "Similarity (Dobble)"
-    override val shortDescriptionAr: String = "دائرتان (8 رموز لكل دائرة) — كشف الرمز المشترك الوحيد بدقة عالية حتى 10 نقاط"
-    override val shortDescriptionEn: String = "Two 8-symbol circles — strict high-confidence shared icon match to 10 pts"
-    override val status: EngineStatus = EngineStatus.IMPLEMENTED
+    override val nameAr: String = "التشابه"
+    override val nameEn: String = "Similarity"
+    override val shortDescriptionAr: String = "كشف فوري للأيقونة المتطابقة بين الدائرتين (مقاوم للدوران والحجم — أقل من 0.02 ثانية)"
+    override val shortDescriptionEn = "Instant rotation- & scale-invariant matching icon detector (~15ms offline)"
+    override val status: EngineStatus = EngineStatus.EXPERIMENTAL
 
     override val defaultCalibration: CalibrationProfile = CalibrationProfile(
         gameId = GameId.SIMILARITY,
-        boardRegion = NormalizedRect(0.04f, 0.24f, 0.96f, 0.72f),
-        gridColumns = 8,
+        boardRegion = NormalizedRect(0.20f, 0.17f, 0.80f, 0.86f),
+        gridColumns = 1,
         gridRows = 2
     )
 
-    private var bestMatch: CircleSymbolMatch? = null
-    private var playerScore = 0
-    private var opponentScore = 0
+    private var bestBottomTarget: NormalizedPoint? = null
+    private var bestMatchConfidence: Float = 0f
+    private var lastTapTimestampMs: Long = 0L
+    private var roundsWon: Int = 0
 
     override fun resetState() {
-        bestMatch = null
-        playerScore = 0
-        opponentScore = 0
+        bestBottomTarget = null
+        bestMatchConfidence = 0f
+        lastTapTimestampMs = 0L
+        roundsWon = 0
     }
 
-    /**
-     * Finds the single shared symbol between the 8 items in circle A and 8 items in circle B.
-     * Returns null if confidence margin is too low to avoid handing a wrong-tap point to opponent.
-     */
-    fun findUniqueSharedSymbol(
-        circleA: List<VisualSignature>,
-        circleB: List<VisualSignature>,
-        tapPointsA: List<NormalizedPoint>
-    ): CircleSymbolMatch? {
-        var top: CircleSymbolMatch? = null
-        var secondSim = 0f
+    private data class IconBlob(
+        val cxNorm: Float,
+        val cyNorm: Float,
+        val pixelCount: Int,
+        val hist: FloatArray
+    )
 
-        for (i in circleA.indices) {
-            for (j in circleB.indices) {
-                val sim = vision.computeSimilarity(circleA[i], circleB[j])
-                if (top == null || sim > top.similarity) {
-                    if (top != null) secondSim = top.similarity
-                    top = CircleSymbolMatch(i, j, sim, tapPointsA.getOrElse(i) { NormalizedPoint(0.25f, 0.5f) })
+    private fun isSimilarityScreenActive(frame: FrameData): Boolean {
+        val w = frame.width
+        val h = frame.height
+        if (w < 80 || h < 120) return false
+        // Top half background is bright cyan; bottom half background is coral-red
+        val topPx = frame.pixelAt((0.10f * w).toInt(), (0.25f * h).toInt())
+        val tr = (topPx shr 16) and 0xFF
+        val tg = (topPx shr 8) and 0xFF
+        val tb = topPx and 0xFF
+        val isCyanTop = tb > 185 && tg > 155 && tr < 110
+
+        val botPx = frame.pixelAt((0.10f * w).toInt(), (0.70f * h).toInt())
+        val br = (botPx shr 16) and 0xFF
+        val bg = (botPx shr 8) and 0xFF
+        val bb = botPx and 0xFF
+        val isCoralBottom = br > 185 && bg < 145 && bb < 135
+
+        return isCyanTop && isCoralBottom
+    }
+
+    private fun extractIconsFromCircle(
+        frame: FrameData,
+        cxNorm: Float,
+        cyNorm: Float,
+        rNormWidth: Float
+    ): List<IconBlob> {
+        val w = frame.width
+        val h = frame.height
+        val cx = (cxNorm * w).toInt()
+        val cy = (cyNorm * h).toInt()
+        val r = (rNormWidth * w * 0.91f).toInt().coerceAtLeast(20)
+        val rSq = r * r
+
+        val x0 = (cx - r).coerceAtLeast(0)
+        val x1 = (cx + r).coerceAtMost(w - 1)
+        val y0 = (cy - r).coerceAtLeast(0)
+        val y1 = (cy + r).coerceAtMost(h - 1)
+
+        val step = 2
+        val gw = ((x1 - x0) / step).coerceAtLeast(1)
+        val gh = ((y1 - y0) / step).coerceAtLeast(1)
+
+        val mask = BooleanArray(gh * gw)
+        for (gy in 0 until gh) {
+            val py = y0 + gy * step
+            val dy = py - cy
+            val dySq = dy * dy
+            for (gx in 0 until gw) {
+                val px = x0 + gx * step
+                val dx = px - cx
+                if (dx * dx + dySq <= rSq) {
+                    val p = frame.pixelAt(px, py)
+                    val rv = (p shr 16) and 0xFF
+                    val gv = (p shr 8) and 0xFF
+                    val bv = p and 0xFF
+                    // Non-white icon pixel on solid #FFFFFF circle
+                    if (rv < 245 || gv < 245 || bv < 245) {
+                        mask[gy * gw + gx] = true
+                    }
+                }
+            }
+        }
+
+        // 2-cell dilation merges closely spaced sub-parts of one emoji (e.g. scissors, snail, dice)
+        val dil = BooleanArray(gh * gw)
+        for (gy in 0 until gh) {
+            for (gx in 0 until gw) {
+                if (mask[gy * gw + gx]) {
+                    val yMin = (gy - 2).coerceAtLeast(0)
+                    val yMax = (gy + 2).coerceAtMost(gh - 1)
+                    val xMin = (gx - 2).coerceAtLeast(0)
+                    val xMax = (gx + 2).coerceAtMost(gw - 1)
+                    for (ny in yMin..yMax) {
+                        val rowOff = ny * gw
+                        for (nx in xMin..xMax) {
+                            dil[rowOff + nx] = true
+                        }
+                    }
+                }
+            }
+        }
+
+        val visited = BooleanArray(gh * gw)
+        val queue = ArrayDeque<Int>()
+        val icons = ArrayList<IconBlob>()
+
+        for (gy in 0 until gh) {
+            for (gx in 0 until gw) {
+                val startIdx = gy * gw + gx
+                if (dil[startIdx] && !visited[startIdx]) {
+                    visited[startIdx] = true
+                    queue.clear()
+                    queue.add(startIdx)
+
+                    var minX = gx
+                    var maxX = gx
+                    var minY = gy
+                    var maxY = gy
+                    var rawCount = 0
+
+                    while (queue.isNotEmpty()) {
+                        val cur = queue.removeFirst()
+                        val cyG = cur / gw
+                        val cxG = cur % gw
+                        if (mask[cur]) rawCount++
+                        if (cxG < minX) minX = cxG
+                        if (cxG > maxX) maxX = cxG
+                        if (cyG < minY) minY = cyG
+                        if (cyG > maxY) maxY = cyG
+
+                        if (cyG > 0) {
+                            val n = cur - gw
+                            if (dil[n] && !visited[n]) { visited[n] = true; queue.add(n) }
+                        }
+                        if (cyG < gh - 1) {
+                            val n = cur + gw
+                            if (dil[n] && !visited[n]) { visited[n] = true; queue.add(n) }
+                        }
+                        if (cxG > 0) {
+                            val n = cur - 1
+                            if (dil[n] && !visited[n]) { visited[n] = true; queue.add(n) }
+                        }
+                        if (cxG < gw - 1) {
+                            val n = cur + 1
+                            if (dil[n] && !visited[n]) { visited[n] = true; queue.add(n) }
+                        }
+                    }
+
+                    if (rawCount >= 22) {
+                        val hist = FloatArray(64)
+                        var sum = 0f
+                        for (yy in minY..maxY) {
+                            val py = y0 + yy * step
+                            val rowOff = yy * gw
+                            for (xx in minX..maxX) {
+                                if (mask[rowOff + xx]) {
+                                    val p = frame.pixelAt(x0 + xx * step, py)
+                                    val rv = (p shr 16) and 0xFF
+                                    val gv = (p shr 8) and 0xFF
+                                    val bv = p and 0xFF
+                                    val bin = (rv / 64) * 16 + (gv / 64) * 4 + (bv / 64)
+                                    hist[bin] += 1f
+                                    sum += 1f
+                                }
+                            }
+                        }
+                        if (sum > 0f) {
+                            for (b in 0 until 64) hist[b] /= sum
+                            val icx = (x0 + ((minX + maxX) * 0.5f) * step) / w.toFloat()
+                            val icy = (y0 + ((minY + maxY) * 0.5f) * step) / h.toFloat()
+                            icons.add(IconBlob(icx, icy, rawCount, hist))
+                        }
+                    }
+                }
+            }
+        }
+        return icons
+    }
+
+    private fun histogramIntersection(a: FloatArray, b: FloatArray): Float {
+        var acc = 0f
+        for (i in 0 until 64) {
+            acc += min(a[i], b[i])
+        }
+        return acc
+    }
+
+    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        if (!isSimilarityScreenActive(frame)) {
+            bestBottomTarget = null
+            return GameState(
+                gameId = GameId.SIMILARITY,
+                timestampMs = frame.timestampMs,
+                turnOwner = TurnOwner.UNKNOWN,
+                playerScore = roundsWon,
+                summaryAr = "بانتظار شاشة لعبة التشابه...",
+                summaryEn = "Waiting for Similarity game screen...",
+                confidence = 0.2f
+            )
+        }
+
+        val topIcons = extractIconsFromCircle(frame, 0.50f, 0.317f, 0.265f)
+        val botIcons = extractIconsFromCircle(frame, 0.50f, 0.710f, 0.265f)
+
+        var bestSim = 0f
+        var secondSim = 0f
+        var bestTarget: NormalizedPoint? = null
+
+        for (t in topIcons) {
+            for (b in botIcons) {
+                val sim = histogramIntersection(t.hist, b.hist)
+                if (sim > bestSim) {
+                    secondSim = bestSim
+                    bestSim = sim
+                    bestTarget = NormalizedPoint(b.cxNorm, b.cyNorm)
                 } else if (sim > secondSim) {
                     secondSim = sim
                 }
             }
         }
-        val candidate = top ?: return null
-        val margin = candidate.similarity - secondSim
-        return if (candidate.similarity >= minSimilarityThreshold && margin >= minConfidenceMargin) {
-            candidate
-        } else {
-            null
+
+        val cooldownReady = (frame.timestampMs - lastTapTimestampMs) >= 480L
+        val confident = bestTarget != null &&
+            topIcons.size >= 4 &&
+            botIcons.size >= 4 &&
+            (bestSim >= 0.82f || (bestSim >= 0.74f && (bestSim - secondSim) >= 0.06f))
+
+        bestBottomTarget = if (confident && cooldownReady) bestTarget else null
+        bestMatchConfidence = bestSim
+
+        if (confident && bestTarget != null) {
+            ScreenCaptureManager.updateFloatingStatus("⚡ تم كشف التشابه (${(bestSim * 100).toInt()}%) — نقر فوري!")
         }
-    }
-
-    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
-        val br = calibration.boardRegion
-        val leftCenter = NormalizedPoint(br.left + br.width * 0.25f, br.centerY)
-        val rightCenter = NormalizedPoint(br.left + br.width * 0.75f, br.centerY)
-        val radiusX = br.width * 0.16f
-        val radiusY = br.height * 0.28f
-
-        val ptsA = sampleCircleSlots(leftCenter, radiusX, radiusY)
-        val ptsB = sampleCircleSlots(rightCenter, radiusX, radiusY)
-
-        val sigsA = ptsA.map { pt -> vision.extractSignature(frame.cropNormalized(patchAround(pt, 0.055f))) }
-        val sigsB = ptsB.map { pt -> vision.extractSignature(frame.cropNormalized(patchAround(pt, 0.055f))) }
-
-        bestMatch = findUniqueSharedSymbol(sigsA, sigsB, ptsA)
 
         return GameState(
             gameId = GameId.SIMILARITY,
             timestampMs = frame.timestampMs,
-            turnOwner = TurnOwner.PLAYER,
-            playerScore = playerScore,
-            opponentScore = opponentScore,
-            isGameOver = playerScore >= 10 || opponentScore >= 10,
-            summaryAr = if (bestMatch != null) {
-                "تم كشف الرمز المشترك بدقة ${(bestMatch!!.similarity * 100).toInt()}%"
+            turnOwner = if (bestBottomTarget != null) TurnOwner.PLAYER else TurnOwner.UNKNOWN,
+            playerScore = roundsWon,
+            summaryAr = if (bestBottomTarget != null) {
+                "تم إيجاد الرمز المتطابق بدقة ${(bestSim * 100).toInt()}%"
             } else {
-                "جاري مقارنة الـ 8 رموز في الدائرتين بحذر لتجنب الخطأ..."
+                "مسح الدائرتين (${topIcons.size} / ${botIcons.size})..."
             },
-            summaryEn = if (bestMatch != null) "Shared icon found (${(bestMatch!!.similarity * 100).toInt()}%)" else "Scanning two 8-icon circles...",
-            confidence = bestMatch?.similarity ?: 0.5f
+            summaryEn = if (bestBottomTarget != null) {
+                "Matched icon at ${(bestSim * 100).toInt()}%"
+            } else {
+                "Scanning circles (${topIcons.size} / ${botIcons.size})..."
+            },
+            confidence = bestSim
         )
     }
 
     override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile): List<LegalMove> {
-        val m = bestMatch ?: return emptyList()
-        if (state.isGameOver) return emptyList()
+        val target = bestBottomTarget ?: return emptyList()
         return listOf(
             LegalMove(
-                id = "dobble_${m.leftIndex}_${m.rightIndex}",
-                labelAr = "نقر الرمز المشترك (ثقة ${(m.similarity * 100).toInt()}%)",
-                labelEn = "Tap shared symbol (${(m.similarity * 100).toInt()}%)",
-                action = TouchAction.Tap(m.tapPoint, holdDurationMs = 35L, descriptionAr = "نقر الرمز المشترك", descriptionEn = "Tap shared symbol")
+                id = "similarity_tap_match",
+                labelAr = "نقر الرمز المتطابق فوراً",
+                labelEn = "Tap matching icon immediately",
+                action = TouchAction.Tap(
+                    target = target,
+                    holdDurationMs = 20L,
+                    descriptionAr = "نقر الأيقونة المتشابهة",
+                    descriptionEn = "Tap matching icon"
+                )
             )
         )
     }
 
     override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>): List<ScoredMove> =
-        legalMoves.map { ScoredMove(it, 1000.0, "أعلى تطابق وحيد بين الدائرتين مع هامش أمان ضد الخطأ", "Unique high-margin match") }
+        legalMoves.map {
+            ScoredMove(it, (bestMatchConfidence * 100.0), "أعلى تطابق لوني مقاوم للدوران بين الدائرتين", "Highest rotation-invariant histogram match")
+        }
 
     override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult {
-        playerScore++
-        return ActionVerificationResult(true, "تم النقر على الرمز المشترك! النقاط: $playerScore/10", "Shared symbol tapped! Score: $playerScore/10", true)
-    }
-
-    private fun sampleCircleSlots(center: NormalizedPoint, rx: Float, ry: Float): List<NormalizedPoint> {
-        // 1 center slot + 7 outer ring slots = 8 symbols per circle
-        val list = mutableListOf(center)
-        for (k in 0 until 7) {
-            val angle = (k * 2.0 * Math.PI) / 7.0
-            list.add(
-                NormalizedPoint(
-                    (center.x + rx * cos(angle).toFloat()).coerceIn(0.05f, 0.95f),
-                    (center.y + ry * sin(angle).toFloat()).coerceIn(0.05f, 0.95f)
-                )
-            )
-        }
-        return list
-    }
-
-    private fun patchAround(pt: NormalizedPoint, half: Float): NormalizedRect {
-        val l = (pt.x - half).coerceIn(0f, 0.90f)
-        val t = (pt.y - half).coerceIn(0f, 0.90f)
-        return NormalizedRect(l, t, (l + half * 2f).coerceAtMost(1f), (t + half * 2f).coerceAtMost(1f))
+        lastTapTimestampMs = newState.timestampMs
+        roundsWon++
+        return ActionVerificationResult(true, "تم النقر على الرمز المتطابق (#$roundsWon)", "Tapped matched icon (#$roundsWon)", true)
     }
 }

@@ -1,6 +1,10 @@
 package com.aigameassistant.telegram.games.memory
 
+import android.graphics.Bitmap
+import android.graphics.Color
 import com.aigameassistant.telegram.domain.model.ActionVerificationResult
+import com.aigameassistant.telegram.platform.capture.MemoryXRayState
+import com.aigameassistant.telegram.platform.capture.ScreenCaptureManager
 import com.aigameassistant.telegram.domain.model.CalibrationProfile
 import com.aigameassistant.telegram.domain.model.EngineStatus
 import com.aigameassistant.telegram.domain.model.GameId
@@ -109,6 +113,8 @@ class MemoryGameEngine(
     private var consecutiveTimeouts: Int = 0
     private var lastRevealedPair: Pair<Int, Int>? = null
     private var lastHighlightedTargets: List<Int> = emptyList()
+    private val revealedThumbnails = mutableMapOf<Int, Bitmap>()
+    var xRayVisualOnlyMode: Boolean = true
 
     override fun resetState() {
         for (i in 0 until TOTAL_CARDS) {
@@ -130,6 +136,8 @@ class MemoryGameEngine(
         consecutiveTimeouts = 0
         lastRevealedPair = null
         lastHighlightedTargets = emptyList()
+        revealedThumbnails.clear()
+        ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
     }
 
     /**
@@ -277,12 +285,14 @@ class MemoryGameEngine(
             if (looksEmpty) {
                 if (emptySlotReference == null) emptySlotReference = sig
                 slots[idx] = existing.copy(status = CardSlotStatus.COLLECTED, lastSignature = sig)
+                revealedThumbnails.remove(idx)
                 continue
             }
 
             val simToEmpty = emptySlotReference?.let { vision.computeSimilarity(sig, it) } ?: 0f
             if (emptySlotReference != null && simToEmpty >= 0.90f && sig.luminanceStdDev < 12f) {
                 slots[idx] = existing.copy(status = CardSlotStatus.COLLECTED, lastSignature = sig)
+                revealedThumbnails.remove(idx)
                 continue
             }
 
@@ -306,6 +316,11 @@ class MemoryGameEngine(
                     seenCount = existing.seenCount + 1
                 )
                 currentlyRevealed.add(idx)
+                if (simToBack < 0.78f && !revealedThumbnails.containsKey(idx)) {
+                    cropCardThumbnail(frame, calibration.boardRegion, idx)?.let { bmp ->
+                        revealedThumbnails[idx] = bmp
+                    }
+                }
             }
         }
 
@@ -365,6 +380,38 @@ class MemoryGameEngine(
             else -> "Scanned $TOTAL_CARDS cards — $collectedPairs/$TOTAL_PAIRS pairs collected"
         }
 
+        // Push real miniature thumbnails for all currently face-down cards that we have seen before
+        val hiddenThumbs = mutableMapOf<Int, Bitmap>()
+        val pairColors = mutableMapOf<Int, Int>()
+        val palette = intArrayOf(
+            Color.parseColor("#EE10B981"),
+            Color.parseColor("#EEF59E0B"),
+            Color.parseColor("#EEF43F5E"),
+            Color.parseColor("#EEA855F7"),
+            Color.parseColor("#EE38BDF8")
+        )
+        knownPairs.forEachIndexed { pairIdx, (a, b) ->
+            val c = palette[pairIdx % palette.size]
+            pairColors[a] = c
+            pairColors[b] = c
+        }
+        for (idx in 0 until TOTAL_CARDS) {
+            if (slots[idx].status == CardSlotStatus.KNOWN_FACE_DOWN) {
+                revealedThumbnails[idx]?.let { hiddenThumbs[idx] = it }
+            }
+        }
+        ScreenCaptureManager.updateMemoryXRay(
+            MemoryXRayState(
+                active = true,
+                boardRegion = calibration.boardRegion,
+                columns = COLUMNS,
+                rows = ROWS,
+                hiddenCardThumbnails = hiddenThumbs,
+                pairBadgeColors = pairColors
+            )
+        )
+        ScreenCaptureManager.updateFloatingStatus("👁️ الذاكرة الشفافة: محفوظ ${revealedThumbnails.size} كرت | أزواج: ${knownPairs.size}")
+
         // Detect dark "اقلب كارتين" pill below row 6 (x: 0.39..0.61, y: 0.845..0.880) on Sawa Note 9
         val myTurnPillPresent = detectYourTurnPill(frame)
         val effectiveTurn = if (myTurnPillPresent) TurnOwner.PLAYER else TurnOwner.OPPONENT
@@ -389,6 +436,7 @@ class MemoryGameEngine(
     }
 
     override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile): List<LegalMove> {
+        if (xRayVisualOnlyMode) return emptyList()
         if (state.isGameOver) return emptyList()
 
         val revealed = slots.filter { it.status == CardSlotStatus.CURRENTLY_REVEALED }
@@ -620,5 +668,32 @@ class MemoryGameEngine(
             y += 3
         }
         return total > 0 && (darkTeal.toFloat() / total) >= 0.30f
+    }
+
+    private fun cropCardThumbnail(frame: FrameData, board: NormalizedRect, slotIdx: Int): Bitmap? {
+        return try {
+            val col = slotIdx % COLUMNS
+            val row = slotIdx / COLUMNS
+            val cellW = board.width / COLUMNS
+            val cellH = board.height / ROWS
+            val left = ((board.left + (col + 0.14f) * cellW) * frame.width).toInt().coerceIn(0, frame.width - 2)
+            val top = ((board.top + (row + 0.14f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 2)
+            val right = ((board.left + (col + 0.86f) * cellW) * frame.width).toInt().coerceIn(left + 1, frame.width)
+            val bottom = ((board.top + (row + 0.86f) * cellH) * frame.height).toInt().coerceIn(top + 1, frame.height)
+            val cw = right - left
+            val ch = bottom - top
+            if (cw < 8 || ch < 8) return null
+            val subPixels = IntArray(cw * ch)
+            for (y in 0 until ch) {
+                val srcOffset = (top + y) * frame.width + left
+                System.arraycopy(frame.pixels, srcOffset, subPixels, y * cw, cw)
+            }
+            val raw = Bitmap.createBitmap(subPixels, cw, ch, Bitmap.Config.ARGB_8888)
+            val scaled = Bitmap.createScaledBitmap(raw, 72, 72, true)
+            if (scaled !== raw) raw.recycle()
+            scaled
+        } catch (_: Throwable) {
+            null
+        }
     }
 }

@@ -296,7 +296,6 @@ data class AppSettings(
             GameId.ARCHERY.name,
             GameId.SOCCER.name,
             GameId.SNOWBALL.name,
-            GameId.SIMILARITY.name,
             GameId.NUMBERS.name
         )
     }

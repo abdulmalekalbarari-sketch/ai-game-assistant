@@ -256,7 +256,8 @@ private fun MainAppShell(
                         onIntervalChange = { viewModel.updateProcessingInterval(it) },
                         onTouchDelayChange = { viewModel.updateTouchDelay(it) },
                         onCloudToggle = { enabled -> viewModel.updateCloudAiToggle(enabled, consentGranted = enabled) },
-                        onSaveApiKey = { viewModel.updateCloudApiKey(it) }
+                        onSaveApiKey = { viewModel.updateCloudApiKey(it) },
+                        onTestApiKey = { viewModel.testCloudConnection(it) }
                     )
                 }
             }
