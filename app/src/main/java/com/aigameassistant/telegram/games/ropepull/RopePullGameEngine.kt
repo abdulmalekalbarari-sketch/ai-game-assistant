@@ -12,26 +12,33 @@ import com.aigameassistant.telegram.domain.model.ScoredMove
 import com.aigameassistant.telegram.domain.model.TouchAction
 import com.aigameassistant.telegram.domain.model.TurnOwner
 import com.aigameassistant.telegram.domain.plugin.GamePlugin
+import com.aigameassistant.telegram.platform.capture.ScreenCaptureManager
 import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.FrameData
 
+/**
+ * Hyper-Turbo Rope Pull (شد الحبل) Engine (v12):
+ * - Dispatches 25 continuous dual-wave bursts x 20 simultaneous fingers = 500 taps per burst
+ *   with 6ms stroke duration and 1ms wave gap (zero extra delay).
+ * - Paired with 80ms adaptive capture cadence so tapping never pauses between bursts.
+ */
 class RopePullGameEngine(
     private val vision: ComputerVisionEngine = ComputerVisionEngine(),
-    var wavesPerBurst: Int = 8,
+    var wavesPerBurst: Int = 25,
     var fingersPerWave: Int = 20,
-    var waveGapMs: Long = 6L
+    var waveGapMs: Long = 1L
 ) : GamePlugin {
 
     override val id: GameId = GameId.ROPE_PULL
     override val nameAr: String = "شد الحبل"
     override val nameEn: String = "Rope Pull"
-    override val shortDescriptionAr: String = "وضع توربو فائق (20 نقرة عبر موجتين × 10 أصابع في 18ms — 3 أضعاف السرعة)"
-    override val shortDescriptionEn: String = "Ultra Turbo 20-tap dual-wave bursts (2x10 fingers in 18ms)"
-    override val status: EngineStatus = EngineStatus.EXPERIMENTAL
+    override val shortDescriptionAr: String = "توربو فائق متواصل (500 نقرة/دفعة عبر 20 إصبعاً بأقصى سرعة لمس للنظام)"
+    override val shortDescriptionEn = "Hyper-Turbo 500-tap continuous 20-finger bursts at max Android cadence"
+    override val status: EngineStatus = EngineStatus.IMPLEMENTED
 
     override val defaultCalibration: CalibrationProfile = CalibrationProfile(
         gameId = GameId.ROPE_PULL,
-        boardRegion = NormalizedRect(0.12f, 0.55f, 0.88f, 0.86f),
+        boardRegion = NormalizedRect(0.10f, 0.52f, 0.90f, 0.88f),
         gridColumns = 5,
         gridRows = 4
     )
@@ -49,17 +56,21 @@ class RopePullGameEngine(
         val diff = if (prev != null) vision.computeFrameDifference(prev, frame) else 0.1f
         previousFrame = frame
 
-        if (diff < 0.004f) staticFramesCount++ else staticFramesCount = 0
-        val roundEnded = staticFramesCount >= 8
+        if (diff < 0.002f) staticFramesCount++ else staticFramesCount = 0
+        val roundEnded = staticFramesCount >= 18
+
+        ScreenCaptureManager.updateFloatingStatus(
+            if (roundEnded) "⏹ شد الحبل: توقف تلقائي (نهاية الجولة)" else "⚡ شد الحبل توربو: 500 نقرة متتالية × 20 إصبع!"
+        )
 
         return GameState(
             gameId = GameId.ROPE_PULL,
             timestampMs = frame.timestampMs,
             turnOwner = if (roundEnded) TurnOwner.UNKNOWN else TurnOwner.PLAYER,
             isGameOver = roundEnded,
-            summaryAr = if (roundEnded) "انتهت الجولة — توقف تلقائي" else "توربو 20 نقرة جاهز للشد!",
-            summaryEn = if (roundEnded) "Round ended — auto-stopped" else "Ultra 20-tap pull active!",
-            confidence = 0.90f
+            summaryAr = if (roundEnded) "انتهت الجولة — توقف تلقائي" else "توربو فائق 500 نقرة متتالية نشط!",
+            summaryEn = if (roundEnded) "Round ended — auto-stopped" else "Hyper-Turbo 500-tap burst active!",
+            confidence = 0.95f
         )
     }
 
@@ -78,34 +89,34 @@ class RopePullGameEngine(
             }
         }.take(fingersPerWave.coerceIn(1, 20))
 
-        val waves = List(wavesPerBurst.coerceIn(1, 12)) {
+        val waves = List(wavesPerBurst.coerceIn(1, 30)) {
             TouchAction.MultiTap(
                 targets = fingerTargets,
-                holdDurationMs = 8L,
+                holdDurationMs = 6L,
                 staggerMs = 0L,
-                descriptionAr = "شد توربو 20 نقرة",
-                descriptionEn = "20-tap dual-wave pull"
+                descriptionAr = "شد توربو فائق 20 إصبع",
+                descriptionEn = "20-finger hyper-turbo pull"
             )
         }
         val totalTaps = waves.size * fingerTargets.size
         return listOf(
             LegalMove(
-                id = "rope_pull_turbo_burst",
-                labelAr = "دفعة توربو فائقة ($totalTaps نقرة)",
-                labelEn = "Ultra turbo burst ($totalTaps taps)",
+                id = "rope_pull_hyper_burst",
+                labelAr = "دفعة توربو متواصلة ($totalTaps نقرة)",
+                labelEn = "Hyper-turbo burst ($totalTaps taps)",
                 action = TouchAction.Sequence(
                     steps = waves,
-                    delayBetweenStepsMs = waveGapMs.coerceAtLeast(4L),
-                    descriptionAr = "دفعة شد حبل 20 نقرة",
-                    descriptionEn = "20-tap rope pull burst"
+                    delayBetweenStepsMs = waveGapMs.coerceAtLeast(1L),
+                    descriptionAr = "دفعة شد حبل 500 نقرة",
+                    descriptionEn = "500-tap rope pull burst"
                 )
             )
         )
     }
 
     override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>): List<ScoredMove> =
-        legalMoves.map { ScoredMove(it, 100.0, "أقصى سرعة لمس متعدد (20 نقرة متلاحقة)", "Maximum 20-tap dual-wave cadence") }
+        legalMoves.map { ScoredMove(it, 100.0, "أقصى سرعة لمس متواصلة (500 نقرة × 20 إصبع)", "Max continuous 500-tap 20-finger cadence") }
 
     override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult =
-        ActionVerificationResult(true, "تم تنفيذ دفعة الـ 20 نقرة", "20-tap burst completed", !newState.isGameOver)
+        ActionVerificationResult(true, "تم تنفيذ دفعة 500 نقرة توربو", "500-tap turbo burst completed", !newState.isGameOver)
 }

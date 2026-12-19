@@ -67,7 +67,8 @@ class TouchAutomationService : AccessibilityService() {
         if (emergencyStop.get()) {
             return TouchExecutionResult(completed = false, interrupted = true, message = "Emergency stop active")
         }
-        if (extraDelayMs > 0L) delay(extraDelayMs)
+        val isTurboMulti = action is TouchAction.MultiTap || (action is TouchAction.Sequence && action.steps.firstOrNull() is TouchAction.MultiTap)
+        if (extraDelayMs > 0L && !isTurboMulti) delay(extraDelayMs)
 
         return when (action) {
             is TouchAction.Tap -> dispatchTap(action.target, action.holdDurationMs)
@@ -112,7 +113,7 @@ class TouchAutomationService : AccessibilityService() {
         // Android GestureDescription allows up to 20 strokes; Galaxy Note 9 digitizer handles 10 simultaneous fingers.
         // Packing 2 waves x 10 fingers delivers 20 taps inside ONE single 18ms gesture!
         val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtMost(20)
-        val safeDuration = durationMs.coerceAtLeast(8L)
+        val safeDuration = durationMs.coerceAtLeast(6L)
         val builder = GestureDescription.Builder()
         points.take(maxStrokes).forEachIndexed { idx, pt ->
             val (px, py) = pt.toPixel(w, h)
@@ -121,7 +122,7 @@ class TouchAutomationService : AccessibilityService() {
             val startTime = if (staggerMs > 0L) {
                 (idx * staggerMs).coerceAtLeast(0L)
             } else {
-                waveIndex * (safeDuration + 2L)
+                waveIndex * (safeDuration + 1L)
             }
             builder.addStroke(GestureDescription.StrokeDescription(path, startTime, safeDuration))
         }

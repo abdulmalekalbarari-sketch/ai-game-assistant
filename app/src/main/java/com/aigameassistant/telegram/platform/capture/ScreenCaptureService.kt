@@ -35,11 +35,13 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.aigameassistant.telegram.MainActivity
 import com.aigameassistant.telegram.R
 import com.aigameassistant.telegram.ai.CloudAIRepository
+import com.aigameassistant.telegram.domain.model.GameId
 import com.aigameassistant.telegram.data.repository.SettingsRepository
 import com.aigameassistant.telegram.platform.automation.TouchAutomationService
 import com.aigameassistant.telegram.vision.ComputerVisionEngine
@@ -68,6 +70,7 @@ class ScreenCaptureService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var statusJob: Job? = null
+    private var gameNameJob: Job? = null
     private var xrayJob: Job? = null
     private var cloudRequestJob: Job? = null
 
@@ -102,6 +105,7 @@ class ScreenCaptureService : Service() {
     private var xrayOverlayView: MemoryXRayOverlayView? = null
     private var playPauseBtnRef: TextView? = null
     private var statusTextRef: TextView? = null
+    private var gamePickerBtnRef: TextView? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -253,7 +257,12 @@ class ScreenCaptureService : Service() {
             val wantCloudShot = pendingSingleCloudShot
 
             if (isPaused && !wantCloudShot && (now - lastCaptureTimestampMs < 500L)) return
-            if (!isPaused && !wantCloudShot && (now - lastCaptureTimestampMs < captureIntervalMs)) return
+            val effectiveInterval = when (ScreenCaptureManager.activeGameId) {
+                GameId.ROPE_PULL -> 80L
+                GameId.NUMBERS, GameId.SIMILARITY -> 150L
+                else -> captureIntervalMs
+            }
+            if (!isPaused && !wantCloudShot && (now - lastCaptureTimestampMs < effectiveInterval)) return
             lastCaptureTimestampMs = now
 
             val plane = image.planes.firstOrNull() ?: return
@@ -474,6 +483,79 @@ class ScreenCaptureService : Service() {
             }
         }
 
+        val dropdownScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                520
+            ).apply { topMargin = 8 }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F20B1220"))
+                cornerRadius = 22f
+                setStroke(1, Color.parseColor("#6638BDF8"))
+            }
+        }
+        val dropdownList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(12, 8, 12, 8)
+        }
+        val gameChoices = listOf(
+            GameId.MEMORY to "🧠 الذاكرة",
+            GameId.SIMILARITY to "⚡ التشابه",
+            GameId.NUMBERS to "🔢 أرقام",
+            GameId.ROPE_PULL to "🪢 شد الحبل",
+            GameId.TOWER to "🏗️ البرج",
+            GameId.LUMBERJACK to "🪓 الحطاب",
+            GameId.KUNG_FU to "🥋 كونغ فو",
+            GameId.SOCCER to "⚽ كورة",
+            GameId.SNOWBALL to "❄️ كورة ثلج",
+            GameId.ARCHERY to "🎯 رماية",
+            GameId.CHIPS to "🍟 شيبس",
+            GameId.CLIMB to "🧗 تسلق",
+            GameId.LUDO to "🎲 لودو",
+            GameId.UNO to "🃏 أونو",
+            GameId.CHESS to "♟️ شطرنج",
+            GameId.CONNECT_FOUR to "🔴 4 في صف",
+            GameId.BILLIARDS to "🎱 بلياردو",
+            GameId.NINJA to "🥷 نينجا",
+            GameId.SQUARE to "🟦 المربع",
+            GameId.THORNS to "🌵 أشواك",
+            GameId.BALOOT to "♠️ بلوت",
+            GameId.JACKAROO to "💎 جاكارو"
+        )
+
+        val gamePickerBtn = TextView(this).apply {
+            text = "▾ ${ScreenCaptureManager.activeGameNameAr}"
+            setTextColor(Color.parseColor("#E0F2FE"))
+            textSize = 12.5f
+            setPadding(12, 8, 10, 8)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#3338BDF8"))
+                cornerRadius = 18f
+            }
+            setOnClickListener {
+                dropdownScroll.visibility = if (dropdownScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+        gamePickerBtnRef = gamePickerBtn
+
+        for ((gid, label) in gameChoices) {
+            val itemTv = TextView(this).apply {
+                text = label
+                setTextColor(Color.parseColor("#F8FAFC"))
+                textSize = 13.5f
+                setPadding(16, 12, 16, 12)
+                setOnClickListener {
+                    lastEmittedFrame = null
+                    ScreenCaptureManager.requestSelectGame(gid)
+                    dropdownScroll.visibility = View.GONE
+                }
+            }
+            dropdownList.addView(itemTv)
+        }
+        dropdownScroll.addView(dropdownList)
+
+        topRow.addView(gamePickerBtn)
         topRow.addView(playPauseBtn)
         topRow.addView(cloudBtn)
         topRow.addView(clearBtn)
@@ -491,6 +573,7 @@ class ScreenCaptureService : Service() {
 
         root.addView(topRow)
         root.addView(statusTv)
+        root.addView(dropdownScroll)
 
         var initialX = 0
         var initialY = 0
@@ -526,6 +609,12 @@ class ScreenCaptureService : Service() {
                 statusTextRef?.text = msg
             }
         }
+        gameNameJob?.cancel()
+        gameNameJob = serviceScope.launch {
+            ScreenCaptureManager.activeGameNameFlow.collect { name ->
+                gamePickerBtnRef?.text = "▾ $name"
+            }
+        }
     }
 
     private fun updatePlayPauseVisual() {
@@ -543,6 +632,8 @@ class ScreenCaptureService : Service() {
     private fun removeOverlays() {
         statusJob?.cancel()
         statusJob = null
+        gameNameJob?.cancel()
+        gameNameJob = null
         xrayJob?.cancel()
         xrayJob = null
         cloudRequestJob?.cancel()
@@ -554,6 +645,7 @@ class ScreenCaptureService : Service() {
             xrayOverlayView = null
             playPauseBtnRef = null
             statusTextRef = null
+            gamePickerBtnRef = null
         }
     }
 
@@ -649,19 +741,22 @@ class ScreenCaptureService : Service() {
 
             // 1. Draw neon-green rings around all detected shapes/numbers + thick double ring on the matching pair
             if (s.highlightCircles.isNotEmpty()) {
-                val thinRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val thinRingPaint = Paint().apply {
+                    isAntiAlias = false
                     style = Paint.Style.STROKE
-                    strokeWidth = 3.5f
+                    strokeWidth = 3.0f
                     color = Color.parseColor("#FF00FF18")
                 }
-                val matchRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val matchRingPaint = Paint().apply {
+                    isAntiAlias = false
                     style = Paint.Style.STROKE
-                    strokeWidth = 9.5f
+                    strokeWidth = 8.0f
                     color = Color.parseColor("#FF00FF18")
                 }
-                val matchOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val matchOuterPaint = Paint().apply {
+                    isAntiAlias = false
                     style = Paint.Style.STROKE
-                    strokeWidth = 4.0f
+                    strokeWidth = 3.0f
                     color = Color.parseColor("#FF00FF18")
                 }
                 for (c in s.highlightCircles) {

@@ -116,6 +116,7 @@ class MemoryGameEngine(
     private val revealedThumbnails = mutableMapOf<Int, Bitmap>()
     private val thumbnailWhiteScores = mutableMapOf<Int, Float>()
     private val thumbnailFirstSeenMs = mutableMapOf<Int, Long>()
+    private val collectedStreak = IntArray(TOTAL_CARDS)
     var xRayVisualOnlyMode: Boolean = true
 
     override fun resetState() {
@@ -141,6 +142,7 @@ class MemoryGameEngine(
         revealedThumbnails.clear()
         thumbnailWhiteScores.clear()
         thumbnailFirstSeenMs.clear()
+        collectedStreak.fill(0)
         ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
     }
 
@@ -233,6 +235,18 @@ class MemoryGameEngine(
     }
 
     override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        // STRICT GUARD: Only run & show overlay when the actual Sawa sky-blue Memory screen is visible!
+        if (!isMemoryScreenActive(frame)) {
+            ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
+            return GameState(
+                gameId = id,
+                timestampMs = frame.timestampMs,
+                turnOwner = TurnOwner.UNKNOWN,
+                summaryAr = "في انتظار شاشة لعبة الذاكرة (خارج اللعبة)...",
+                summaryEn = "Waiting for Memory game screen...",
+                confidence = 0f
+            )
+        }
         if (turnStartedAtMs == 0L) {
             turnStartedAtMs = frame.timestampMs
         }
@@ -326,11 +340,11 @@ class MemoryGameEngine(
                 currentlyRevealed.add(idx)
                 val firstSeen = thumbnailFirstSeenMs[idx]
                 // Only capture/refine during the first 1100ms after a card opens so our own overlay NEVER overwrites it!
-                val withinCaptureWindow = (firstSeen == null) || ((frame.timestampMs - firstSeen) <= 1100L)
+                val withinCaptureWindow = (firstSeen == null) || ((frame.timestampMs - firstSeen) <= 1300L)
                 if (withinCaptureWindow) {
                     val whiteRatio = computeCardWhiteRatio(frame, calibration.boardRegion, idx)
                     val prevWhite = thumbnailWhiteScores[idx] ?: 0f
-                    if (whiteRatio >= 0.22f && whiteRatio > prevWhite + 0.015f) {
+                    if (whiteRatio >= 0.16f && (firstSeen == null || whiteRatio > prevWhite + 0.012f)) {
                         cropCardThumbnail(frame, calibration.boardRegion, idx)?.let { bmp ->
                             revealedThumbnails[idx] = bmp
                             thumbnailWhiteScores[idx] = whiteRatio
@@ -412,14 +426,20 @@ class MemoryGameEngine(
             pairColors[a] = c
             pairColors[b] = c
         }
-        // Remove thumbnails ONLY if the uncovered outer border of the card disappeared (pair collected!)
+        // Remove thumbnails ONLY if the outer card band turns >=82% pure sky-blue for 2 consecutive frames
         val iter = revealedThumbnails.entries.iterator()
         while (iter.hasNext()) {
             val (slotIdx, _) = iter.next()
-            if (isCardBorderGone(frame, calibration.boardRegion, slotIdx)) {
-                iter.remove()
-                thumbnailWhiteScores.remove(slotIdx)
-                thumbnailFirstSeenMs.remove(slotIdx)
+            if (isCardBandPureSkyBlue(frame, calibration.boardRegion, slotIdx)) {
+                collectedStreak[slotIdx]++
+                if (collectedStreak[slotIdx] >= 2) {
+                    iter.remove()
+                    thumbnailWhiteScores.remove(slotIdx)
+                    thumbnailFirstSeenMs.remove(slotIdx)
+                    collectedStreak[slotIdx] = 0
+                }
+            } else {
+                collectedStreak[slotIdx] = 0
             }
         }
         // Keep ALL remaining saved thumbnails rock-solid & steadily drawn (ZERO flickering!)
@@ -751,33 +771,58 @@ class MemoryGameEngine(
         return if (total > 0) whiteCount.toFloat() / total.toFloat() else 0f
     }
 
+    private fun isSkyBluePx(r: Int, g: Int, b: Int): Boolean =
+        b > 175 && g > 135 && r < 105 && (b - r) > 85
+
     /**
-     * Checks the uncovered top/bottom outer border of a card cell (outside our inner thumbnail padding).
-     * When a pair is collected, the dark-navy card border disappears into bright cyan background.
+     * Strictly verifies we are on the real Sawa Memory sky-blue screen (never triggers on Telegram chat!).
      */
-    private fun isCardBorderGone(frame: FrameData, board: NormalizedRect, slotIdx: Int): Boolean {
+    private fun isMemoryScreenActive(frame: FrameData): Boolean {
+        if (frame.width < 80 || frame.height < 120) return false
+        val pts = arrayOf(
+            0.03f to 0.30f, 0.97f to 0.30f,
+            0.03f to 0.55f, 0.97f to 0.55f,
+            0.03f to 0.78f, 0.97f to 0.78f
+        )
+        var skyHits = 0
+        for ((xn, yn) in pts) {
+            val p = frame.pixelAt(
+                (xn * frame.width).toInt().coerceIn(0, frame.width - 1),
+                (yn * frame.height).toInt().coerceIn(0, frame.height - 1)
+            )
+            if (isSkyBluePx((p shr 16) and 0xFF, (p shr 8) and 0xFF, p and 0xFF)) skyHits++
+        }
+        return skyHits >= 4
+    }
+
+    /**
+     * Checks the 2D outer top/bottom border bands of a card cell (row + 0.05..0.10 and 0.90..0.95).
+     * Returns true ONLY when >= 82% of that band is pure Sawa sky-blue (meaning the card truly disappeared).
+     */
+    private fun isCardBandPureSkyBlue(frame: FrameData, board: NormalizedRect, slotIdx: Int): Boolean {
         val col = slotIdx % COLUMNS
         val row = slotIdx / COLUMNS
         val cellW = board.width / COLUMNS
         val cellH = board.height / ROWS
-        val left = ((board.left + (col + 0.18f) * cellW) * frame.width).toInt().coerceIn(0, frame.width - 2)
-        val right = ((board.left + (col + 0.82f) * cellW) * frame.width).toInt().coerceIn(left + 1, frame.width)
-        val topBorderY = ((board.top + (row + 0.04f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 1)
-        val botBorderY = ((board.top + (row + 0.96f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 1)
-        var darkBorderHits = 0
+        val left = ((board.left + (col + 0.16f) * cellW) * frame.width).toInt().coerceIn(0, frame.width - 2)
+        val right = ((board.left + (col + 0.84f) * cellW) * frame.width).toInt().coerceIn(left + 1, frame.width)
+        val yBands = listOf(
+            ((board.top + (row + 0.06f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 1),
+            ((board.top + (row + 0.085f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 1),
+            ((board.top + (row + 0.915f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 1),
+            ((board.top + (row + 0.94f) * cellH) * frame.height).toInt().coerceIn(0, frame.height - 1)
+        )
+        var skyHits = 0
         var total = 0
-        for (y in listOf(topBorderY, botBorderY)) {
+        for (y in yBands) {
             var x = left
             while (x < right) {
                 val p = frame.pixelAt(x, y)
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                if (r < 75 && g < 110 && b < 140) darkBorderHits++
+                if (isSkyBluePx((p shr 16) and 0xFF, (p shr 8) and 0xFF, p and 0xFF)) skyHits++
                 total++
                 x += 2
             }
         }
-        return total > 0 && (darkBorderHits.toFloat() / total.toFloat()) < 0.08f
+        return total > 0 && (skyHits.toFloat() / total.toFloat()) >= 0.82f
     }
 }

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
 import com.aigameassistant.telegram.domain.model.CaptureQuality
+import com.aigameassistant.telegram.domain.model.GameId
 import com.aigameassistant.telegram.domain.model.NormalizedPoint
 import com.aigameassistant.telegram.domain.model.NormalizedRect
 import com.aigameassistant.telegram.vision.FrameData
@@ -55,7 +56,7 @@ data class MemoryXRayState(
 )
 
 /**
- * Coordinates MediaProjection foreground service, embedded Floating Control Bar,
+ * Coordinates MediaProjection foreground service, embedded Floating Control Bar (with dropdown game switcher),
  * transparent non-touchable Memory X-Ray Overlay, and foreground-service Cloud Advisor.
  */
 object ScreenCaptureManager {
@@ -77,15 +78,31 @@ object ScreenCaptureManager {
     private val _clearMemoryTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val clearMemoryTrigger: SharedFlow<Unit> = _clearMemoryTrigger.asSharedFlow()
 
+    private val _selectGameTrigger = MutableSharedFlow<GameId>(extraBufferCapacity = 2)
+    val selectGameTrigger: SharedFlow<GameId> = _selectGameTrigger.asSharedFlow()
+
+    private val _activeGameNameFlow = MutableStateFlow("الذاكرة")
+    val activeGameNameFlow: StateFlow<String> = _activeGameNameFlow.asStateFlow()
+
+    @Volatile
+    var activeGameId: GameId = GameId.MEMORY
+
     @Volatile
     var activeGameNameAr: String = "الذاكرة"
 
     @Volatile
     var activeGameNameEn: String = "Memory"
 
-    fun setActiveGameInfo(nameAr: String, nameEn: String) {
+    fun setActiveGameInfo(nameAr: String, nameEn: String, gameId: GameId = activeGameId) {
+        activeGameId = gameId
         activeGameNameAr = nameAr
         activeGameNameEn = nameEn
+        _activeGameNameFlow.value = nameAr
+    }
+
+    fun requestSelectGame(gameId: GameId) {
+        activeGameId = gameId
+        _selectGameTrigger.tryEmit(gameId)
     }
 
     fun startCapture(

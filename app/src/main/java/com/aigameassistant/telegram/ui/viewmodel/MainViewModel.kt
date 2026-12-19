@@ -116,6 +116,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 container.localAIEngine.resetSession(_uiState.value.selectedGameId)
             }
         }
+        viewModelScope.launch {
+            ScreenCaptureManager.selectGameTrigger.collect { newGameId ->
+                selectGame(newGameId)
+            }
+        }
     }
 
     private suspend fun onFrameReceived(frame: FrameData) {
@@ -165,7 +170,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         container.pluginManager.getPlugin(prevGameId)?.resetState()
         container.localAIEngine.resetSession(gameId)
         val p = container.pluginManager.getPlugin(gameId)
-        ScreenCaptureManager.setActiveGameInfo(p?.nameAr ?: gameId.name, p?.nameEn ?: gameId.name)
+        ScreenCaptureManager.setActiveGameInfo(p?.nameAr ?: gameId.name, p?.nameEn ?: gameId.name, gameId)
         ScreenCaptureManager.updateMemoryXRay(com.aigameassistant.telegram.platform.capture.MemoryXRayState(active = false))
         if (_uiState.value.captureStatus.isCapturing && !_uiState.value.captureStatus.isPaused) {
             TouchAutomationService.getInstance()?.clearEmergencyStop()
