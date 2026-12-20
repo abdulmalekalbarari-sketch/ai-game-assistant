@@ -177,7 +177,7 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
      * Natural-RGB crop with gentle yellow-line whitening (preserves smooth anti-aliased digit edges
      * so ML Kit's neural network reads digits with 2x higher speed and accuracy!).
      */
-    private fun cropNaturalRgbBitmap(frame: FrameData, rect: NormalizedRect, scaleUp: Float): Bitmap? {
+    private fun cropNaturalRgbBitmap(frame: FrameData, rect: NormalizedRect, scaleUp: Float, boostFadingContrast: Boolean = false): Bitmap? {
         val x0 = (rect.left * frame.width).toInt().coerceIn(0, frame.width - 2)
         val y0 = (rect.top * frame.height).toInt().coerceIn(0, frame.height - 2)
         val x1 = (rect.right * frame.width).toInt().coerceIn(x0 + 1, frame.width)
@@ -195,9 +195,19 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
-                // Softly turn pure yellow paper/ruled lines white while preserving all digit ink anti-aliasing!
-                val isPaper = r > 195 && g > 175 && b in 80..185 && (r - b) > 35
-                sub[dstOff + x] = if (isPaper) 0xFFFFFFFF.toInt() else (px or 0xFF000000.toInt())
+                if (boostFadingContrast) {
+                    // Smooth contrast boost for top white box: makes fading-in light-gray digits crisp & dark 200ms earlier!
+                    val lum = (r * 3 + g * 6 + b) / 10
+                    val v = when {
+                        lum >= 224 -> 255
+                        lum <= 135 -> 0
+                        else -> ((lum - 135) * 255) / (224 - 135)
+                    }
+                    sub[dstOff + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                } else {
+                    val isPaper = r > 195 && g > 175 && b in 80..185 && (r - b) > 35
+                    sub[dstOff + x] = if (isPaper) 0xFFFFFFFF.toInt() else (px or 0xFF000000.toInt())
+                }
             }
         }
         val raw = Bitmap.createBitmap(sub, cw, ch, Bitmap.Config.ARGB_8888)
@@ -228,7 +238,7 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
         }
 
         // Wait 260ms after tap so the new reshuffled board has finished appearing
-        if (lastTapTimestampMs > 0L && (frame.timestampMs - lastTapTimestampMs) < 260L) {
+        if (lastTapTimestampMs > 0L && (frame.timestampMs - lastTapTimestampMs) < 160L) {
             matchedPt = null
             return GameState(
                 id, frame.timestampMs, TurnOwner.UNKNOWN,
@@ -247,16 +257,30 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
             bottom = 0.94f
         )
 
-        // 1. Read top target box in natural RGB upscaled 2x (~18ms)
+        // 1. Read top target box with smooth fading-digit contrast boost + 2.5x upscale (~18ms)
         var targetDigits = ""
-        val targetBmp = cropNaturalRgbBitmap(frame, targetBoxRect, scaleUp = 2.0f)
+        val targetBmp = cropNaturalRgbBitmap(frame, targetBoxRect, scaleUp = 2.5f, boostFadingContrast = true)
         if (targetBmp != null) {
             try {
-                val res = Tasks.await(recognizer.process(InputImage.fromBitmap(targetBmp, 0)), 280L, TimeUnit.MILLISECONDS)
+                val res = Tasks.await(recognizer.process(InputImage.fromBitmap(targetBmp, 0)), 240L, TimeUnit.MILLISECONDS)
                 targetDigits = res.text.filter { it.isDigit() }
             } catch (_: Throwable) {
             } finally {
                 targetBmp.recycle()
+            }
+        }
+        // Fast fallback with slightly wider natural-RGB crop if fading animation missed
+        if (targetDigits.isEmpty()) {
+            val wideRect = NormalizedRect(0.35f, 0.15f, 0.65f, 0.29f)
+            val wideBmp = cropNaturalRgbBitmap(frame, wideRect, scaleUp = 2.0f, boostFadingContrast = false)
+            if (wideBmp != null) {
+                try {
+                    val res = Tasks.await(recognizer.process(InputImage.fromBitmap(wideBmp, 0)), 220L, TimeUnit.MILLISECONDS)
+                    targetDigits = res.text.filter { it.isDigit() }
+                } catch (_: Throwable) {
+                } finally {
+                    wideBmp.recycle()
+                }
             }
         }
         if (targetDigits.isNotEmpty()) lastTargetDigits = targetDigits

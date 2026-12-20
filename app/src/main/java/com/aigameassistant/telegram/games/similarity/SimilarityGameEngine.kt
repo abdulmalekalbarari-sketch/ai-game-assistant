@@ -54,6 +54,8 @@ class SimilarityGameEngine(
     private var lastTapTimestampMs: Long = 0L
     private var lastHighlightMs: Long = 0L
     private var roundsWon: Int = 0
+    private var prevConsensusPt: NormalizedPoint? = null
+    private var consensusCount: Int = 0
 
     // 12 rotation angles every 30 degrees (fast & accurate)
     private val cosTable = FloatArray(12) { i -> cos(Math.toRadians(i * 30.0)).toFloat() }
@@ -65,6 +67,8 @@ class SimilarityGameEngine(
         lastTapTimestampMs = 0L
         lastHighlightMs = 0L
         roundsWon = 0
+        prevConsensusPt = null
+        consensusCount = 0
         ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
     }
 
@@ -121,6 +125,48 @@ class SimilarityGameEngine(
         val mx = max(r, max(g, b))
         val mn = min(r, min(g, b))
         return (mx - mn) > 55 && mx > 130
+    }
+
+    private data class CircleBounds(val cxNorm: Float, val cyNorm: Float, val rNormW: Float)
+
+    /** Dynamically locates a white game circle in [yStart..yEnd] so Note 9 aspect ratio never clips the black border! */
+    private fun findWhiteCircle(frame: FrameData, yStartNorm: Float, yEndNorm: Float, fallbackCy: Float): CircleBounds {
+        val w = frame.width
+        val h = frame.height
+        val x0 = (0.18f * w).toInt()
+        val x1 = (0.82f * w).toInt()
+        val y0 = (yStartNorm * h).toInt().coerceIn(0, h - 1)
+        val y1 = (yEndNorm * h).toInt().coerceIn(y0 + 1, h - 1)
+        var minX = x1; var maxX = x0; var minY = y1; var maxY = y0
+        var hits = 0
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val p = frame.pixelAt(x, y)
+                val rv = (p shr 16) and 0xFF
+                val gv = (p shr 8) and 0xFF
+                val bv = p and 0xFF
+                if (rv > 240 && gv > 240 && bv > 240) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    hits++
+                }
+                x += 4
+            }
+            y += 4
+        }
+        val bw = maxX - minX
+        val bh = maxY - minY
+        if (hits >= 80 && bw > w * 0.36f && bh > w * 0.36f) {
+            val cx = ((minX + maxX) * 0.5f) / w
+            val cy = ((minY + maxY) * 0.5f) / h
+            val rNormW = (min(bw, bh) * 0.485f / w).coerceIn(0.20f, 0.30f)
+            return CircleBounds(cx, cy, rNormW)
+        }
+        return CircleBounds(0.50f, fallbackCy, 0.255f)
     }
 
     private fun isSimilarityScreenActive(frame: FrameData): Boolean {
@@ -385,8 +431,10 @@ class SimilarityGameEngine(
             )
         }
 
-        val topIcons = extractIconsFromCircle(frame, 0.50f, 0.317f, 0.265f)
-        val botIcons = extractIconsFromCircle(frame, 0.50f, 0.710f, 0.265f)
+        val topCircle = findWhiteCircle(frame, 0.14f, 0.48f, 0.317f)
+        val botCircle = findWhiteCircle(frame, 0.54f, 0.88f, 0.710f)
+        val topIcons = extractIconsFromCircle(frame, topCircle.cxNorm, topCircle.cyNorm, topCircle.rNormW)
+        val botIcons = extractIconsFromCircle(frame, botCircle.cxNorm, botCircle.cyNorm, botCircle.rNormW)
 
         var bestTopIdx = -1
         var bestBotIdx = -1
@@ -425,23 +473,38 @@ class SimilarityGameEngine(
         }
 
         val margin = bestRawSim - secondRawSim
-        val confident = bestTopIdx >= 0 && bestBotIdx >= 0 &&
-            (bestRawSim >= 0.76f || (bestRawSim >= 0.66f && margin >= 0.065f))
+        val strongMatch = bestTopIdx >= 0 && bestBotIdx >= 0 &&
+            (bestRawSim >= 0.80f || (bestRawSim >= 0.72f && margin >= 0.085f))
 
-        val targetPt = if (confident) NormalizedPoint(botIcons[bestBotIdx].cxNorm, botIcons[bestBotIdx].cyNorm) else null
-        bestBottomTarget = targetPt
+        val candidatePt = if (strongMatch) NormalizedPoint(botIcons[bestBotIdx].cxNorm, botIcons[bestBotIdx].cyNorm) else null
+        if (candidatePt != null) {
+            val prev = prevConsensusPt
+            if (prev != null && abs(prev.x - candidatePt.x) < 0.04f && abs(prev.y - candidatePt.y) < 0.04f) {
+                consensusCount++
+            } else {
+                prevConsensusPt = candidatePt
+                consensusCount = 1
+            }
+        } else {
+            prevConsensusPt = null
+            consensusCount = 0
+        }
+
+        // Only auto-tap after 2-frame consensus (zero penalty taps during animations or uncertain frames!)
+        val readyToTap = candidatePt != null && consensusCount >= 2
+        bestBottomTarget = if (readyToTap) candidatePt else null
         bestMatchConfidence = bestRawSim
 
-        if (confident && targetPt != null) {
+        if (readyToTap && candidatePt != null) {
             lastHighlightMs = frame.timestampMs
             val pairCircles = listOf(
                 HighlightCircle(topIcons[bestTopIdx].cxNorm, topIcons[bestTopIdx].cyNorm, topIcons[bestTopIdx].radiusNormW, isMatched = true),
                 HighlightCircle(botIcons[bestBotIdx].cxNorm, botIcons[bestBotIdx].cyNorm, botIcons[bestBotIdx].radiusNormW, isMatched = true)
             )
             ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = true, highlightCircles = pairCircles))
-            ScreenCaptureManager.updateFloatingStatus("⚡ التشابه (${(bestRawSim * 100).toInt()}%) — نقر فوري!")
+            ScreenCaptureManager.updateFloatingStatus("⚡ التشابه (${(bestRawSim * 100).toInt()}%) — تطابق مؤكد!")
         } else {
-            ScreenCaptureManager.updateFloatingStatus("🔍 التشابه: فحص (${topIcons.size} / ${botIcons.size})...")
+            ScreenCaptureManager.updateFloatingStatus("🔍 التشابه: فحص (${topIcons.size} / ${botIcons.size}) — ثقة ${(bestRawSim * 100).toInt()}%")
         }
 
         return GameState(
@@ -472,6 +535,8 @@ class SimilarityGameEngine(
 
     override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult {
         lastTapTimestampMs = newState.timestampMs
+        prevConsensusPt = null
+        consensusCount = 0
         roundsWon++
         return ActionVerificationResult(true, "تم النقر على المتطابق (#$roundsWon)", "Tapped match (#$roundsWon)", true)
     }

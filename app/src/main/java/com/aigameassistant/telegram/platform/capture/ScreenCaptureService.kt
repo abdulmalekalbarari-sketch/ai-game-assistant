@@ -259,7 +259,9 @@ class ScreenCaptureService : Service() {
             if (isPaused && !wantCloudShot && (now - lastCaptureTimestampMs < 500L)) return
             val effectiveInterval = when (ScreenCaptureManager.activeGameId) {
                 GameId.ROPE_PULL -> 80L
-                GameId.NUMBERS, GameId.SIMILARITY -> 150L
+                GameId.LUMBERJACK, GameId.KUNG_FU -> 85L
+                GameId.NUMBERS -> 100L
+                GameId.SIMILARITY -> 110L
                 else -> captureIntervalMs
             }
             if (!isPaused && !wantCloudShot && (now - lastCaptureTimestampMs < effectiveInterval)) return

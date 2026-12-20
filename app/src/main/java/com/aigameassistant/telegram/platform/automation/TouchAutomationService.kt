@@ -67,7 +67,7 @@ class TouchAutomationService : AccessibilityService() {
         if (emergencyStop.get()) {
             return TouchExecutionResult(completed = false, interrupted = true, message = "Emergency stop active")
         }
-        val isTurboMulti = action is TouchAction.MultiTap || (action is TouchAction.Sequence && action.steps.firstOrNull() is TouchAction.MultiTap)
+        val isTurboMulti = action is TouchAction.MultiTap || action is TouchAction.Sequence
         if (extraDelayMs > 0L && !isTurboMulti) delay(extraDelayMs)
 
         return when (action) {
