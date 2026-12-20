@@ -129,7 +129,6 @@ class SimilarityGameEngine(
 
     private data class CircleBounds(val cxNorm: Float, val cyNorm: Float, val rNormW: Float)
 
-    /** Dynamically locates a white game circle in [yStart..yEnd] so Note 9 aspect ratio never clips the black border! */
     private fun findWhiteCircle(frame: FrameData, yStartNorm: Float, yEndNorm: Float, fallbackCy: Float): CircleBounds {
         val w = frame.width
         val h = frame.height
