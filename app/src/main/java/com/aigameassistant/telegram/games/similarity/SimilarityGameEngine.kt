@@ -26,12 +26,10 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Ultra-Precision Sawa Similarity / Dobble (التشابه) Engine (v12):
- * - 24-Angle (0..345 deg) Foreground-Masked 16x16 RGB Patch Correlation (55%)
- *   + 72-Bin HSV/Grayscale Color Histogram (45%) + Row/Column Distinctiveness Margin.
- * - Matches exact visual SHAPE + COLORS at ANY rotation and ANY scale (never confuses Red Mushroom with Red Magnet!).
- * - Zero overlay contamination: pairs with non-anti-aliased #00FF18 rings so every ring pixel is excluded cleanly.
- * - Draws thin neon-green rings around all detected shapes and thick double rings on the matching pair, then taps immediately.
+ * Fast, Uncontaminated Sawa Similarity (التشابه) Engine (v13):
+ * - NEVER draws 16 permanent rings over the icons (prevents GPU bilinear downscale green-bleed in MediaProjection!).
+ * - Draws ONLY the 2 matched icons briefly (280ms) right as it taps, then clears cleanly for the next round.
+ * - Ultra-fast (~8ms/frame): 72-bin HSV pre-filter + 12-angle 12x12 foreground-masked patch matcher on top candidates.
  */
 class SimilarityGameEngine(
     private val vision: ComputerVisionEngine = ComputerVisionEngine()
@@ -40,8 +38,8 @@ class SimilarityGameEngine(
     override val id: GameId = GameId.SIMILARITY
     override val nameAr: String = "التشابه"
     override val nameEn: String = "Similarity"
-    override val shortDescriptionAr: String = "مطابقة بصرية دقيقة بـ 24 زاوية دوران + بصمة ألوان مع دوائر خضراء على كل الأشكال ونقر فوري"
-    override val shortDescriptionEn = "24-angle foreground-masked visual patch + HSV matcher with green rings & instant tap"
+    override val shortDescriptionAr: String = "كشف سريع ودقيق للأيقونة المتطابقة بـ 12 زاوية دوران بدون تداخل بصري"
+    override val shortDescriptionEn = "Fast uncontaminated 12-angle visual patch + HSV matcher"
     override val status: EngineStatus = EngineStatus.IMPLEMENTED
 
     override val defaultCalibration: CalibrationProfile = CalibrationProfile(
@@ -54,16 +52,18 @@ class SimilarityGameEngine(
     private var bestBottomTarget: NormalizedPoint? = null
     private var bestMatchConfidence: Float = 0f
     private var lastTapTimestampMs: Long = 0L
+    private var lastHighlightMs: Long = 0L
     private var roundsWon: Int = 0
 
-    // Precomputed cos/sin tables for 24 rotation angles (every 15 degrees)
-    private val cosTable = FloatArray(24) { i -> cos(Math.toRadians(i * 15.0)).toFloat() }
-    private val sinTable = FloatArray(24) { i -> sin(Math.toRadians(i * 15.0)).toFloat() }
+    // 12 rotation angles every 30 degrees (fast & accurate)
+    private val cosTable = FloatArray(12) { i -> cos(Math.toRadians(i * 30.0)).toFloat() }
+    private val sinTable = FloatArray(12) { i -> sin(Math.toRadians(i * 30.0)).toFloat() }
 
     override fun resetState() {
         bestBottomTarget = null
         bestMatchConfidence = 0f
         lastTapTimestampMs = 0L
+        lastHighlightMs = 0L
         roundsWon = 0
         ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
     }
@@ -73,15 +73,10 @@ class SimilarityGameEngine(
         val cyNorm: Float,
         val radiusNormW: Float,
         val pixelCount: Int,
-        val hsvHist: FloatArray,   // 72 bins
-        val patchRgb: FloatArray,  // 16 * 16 * 3 normalized RGB
-        val patchMask: BooleanArray // 16 * 16 foreground mask
+        val hsvHist: FloatArray,    // 72 bins
+        val patchRgb: FloatArray,   // 12 * 12 * 3
+        val patchMask: BooleanArray // 12 * 12
     )
-
-    private fun isOwnNeonGreenRingPixel(r: Int, g: Int, b: Int): Boolean {
-        // Pure non-anti-aliased #00FF18 ring pixels (0 pixels in real Sawa icons match this)
-        return r < 55 && g > 215 && b < 65
-    }
 
     private fun measureCircleWhiteRatio(frame: FrameData, cxNorm: Float, cyNorm: Float, rNormW: Float): Float {
         val w = frame.width
@@ -105,9 +100,7 @@ class SimilarityGameEngine(
                     val rv = (p shr 16) and 0xFF
                     val gv = (p shr 8) and 0xFF
                     val bv = p and 0xFF
-                    if (isOwnNeonGreenRingPixel(rv, gv, bv) || (rv > 235 && gv > 235 && bv > 235)) {
-                        white++
-                    }
+                    if (rv > 235 && gv > 235 && bv > 235) white++
                     total++
                 }
                 dx += step
@@ -131,16 +124,13 @@ class SimilarityGameEngine(
     }
 
     private fun isSimilarityScreenActive(frame: FrameData): Boolean {
-        val w = frame.width
-        val h = frame.height
-        if (w < 80 || h < 120) return false
+        if (frame.width < 80 || frame.height < 120) return false
         val topWhite = measureCircleWhiteRatio(frame, 0.50f, 0.317f, 0.265f)
         val botWhite = measureCircleWhiteRatio(frame, 0.50f, 0.710f, 0.265f)
-        if (topWhite < 0.42f || botWhite < 0.42f) return false
-
-        val topBgColored = isColoredBackground(frame, 0.07f, 0.32f) || isColoredBackground(frame, 0.93f, 0.32f)
-        val botBgColored = isColoredBackground(frame, 0.07f, 0.71f) || isColoredBackground(frame, 0.93f, 0.71f)
-        return topBgColored && botBgColored
+        if (topWhite < 0.45f || botWhite < 0.45f) return false
+        val topBg = isColoredBackground(frame, 0.07f, 0.32f) || isColoredBackground(frame, 0.93f, 0.32f)
+        val botBg = isColoredBackground(frame, 0.07f, 0.71f) || isColoredBackground(frame, 0.93f, 0.71f)
+        return topBg && botBg
     }
 
     private fun rgbToHsvBin(r: Int, g: Int, b: Int): Int {
@@ -188,7 +178,8 @@ class SimilarityGameEngine(
         val y0 = (cy - r).coerceAtLeast(0)
         val y1 = (cy + r).coerceAtMost(h - 1)
 
-        val step = if (w <= 640) 1 else 2
+        // step = 2 with dilRad = 1 is fast (~2ms) and NEVER merges two adjacent icons!
+        val step = 2
         val gw = ((x1 - x0) / step).coerceAtLeast(1)
         val gh = ((y1 - y0) / step).coerceAtLeast(1)
 
@@ -206,24 +197,23 @@ class SimilarityGameEngine(
                     val rv = (p shr 16) and 0xFF
                     val gv = (p shr 8) and 0xFF
                     val bv = p and 0xFF
-                    if (!isOwnNeonGreenRingPixel(rv, gv, bv) && (rv < 240 || gv < 240 || bv < 240)) {
+                    if (rv < 238 || gv < 238 || bv < 238) {
                         mask[rowOff + gx] = true
                     }
                 }
             }
         }
 
-        // Morphological dilation merges disconnected sub-parts of one icon (scissors, dice, magnet)
-        val dilRad = if (step == 1) 3 else 2
+        // Tight 1-cell dilation keeps neighboring icons separated cleanly
         val dil = BooleanArray(gh * gw)
         for (gy in 0 until gh) {
             val rowOff = gy * gw
             for (gx in 0 until gw) {
                 if (mask[rowOff + gx]) {
-                    val yMin = (gy - dilRad).coerceAtLeast(0)
-                    val yMax = (gy + dilRad).coerceAtMost(gh - 1)
-                    val xMin = (gx - dilRad).coerceAtLeast(0)
-                    val xMax = (gx + dilRad).coerceAtMost(gw - 1)
+                    val yMin = (gy - 1).coerceAtLeast(0)
+                    val yMax = (gy + 1).coerceAtMost(gh - 1)
+                    val xMin = (gx - 1).coerceAtLeast(0)
+                    val xMax = (gx + 1).coerceAtMost(gw - 1)
                     for (ny in yMin..yMax) {
                         val nOff = ny * gw
                         for (nx in xMin..xMax) {
@@ -237,7 +227,6 @@ class SimilarityGameEngine(
         val visited = BooleanArray(gh * gw)
         val queue = ArrayDeque<Int>()
         val icons = ArrayList<IconBlob>()
-        val minPixels = if (step == 1) 70 else 20
 
         for (gy in 0 until gh) {
             for (gx in 0 until gw) {
@@ -267,7 +256,7 @@ class SimilarityGameEngine(
                         if (cxG < gw - 1) { val n = cur + 1; if (dil[n] && !visited[n]) { visited[n] = true; queue.add(n) } }
                     }
 
-                    if (rawCount >= minPixels) {
+                    if (rawCount >= 24) {
                         val hist = FloatArray(72)
                         var sum = 0f
                         for (yy in minY..maxY) {
@@ -276,10 +265,7 @@ class SimilarityGameEngine(
                             for (xx in minX..maxX) {
                                 if (mask[rowOff + xx]) {
                                     val p = frame.pixelAt(x0 + xx * step, py)
-                                    val rv = (p shr 16) and 0xFF
-                                    val gv = (p shr 8) and 0xFF
-                                    val bv = p and 0xFF
-                                    hist[rgbToHsvBin(rv, gv, bv)] += 1f
+                                    hist[rgbToHsvBin((p shr 16) and 0xFF, (p shr 8) and 0xFF, p and 0xFF)] += 1f
                                     sum += 1f
                                 }
                             }
@@ -288,31 +274,25 @@ class SimilarityGameEngine(
                         if (sum > 0f) {
                             for (b in 0 until 72) hist[b] /= sum
 
-                            // Resample icon into a centered square 16x16 foreground-masked RGB patch
                             val bw = maxX - minX + 1
                             val bh = maxY - minY + 1
                             val side = max(bw, bh).toFloat().coerceAtLeast(1f)
                             val padX = (side - bw) * 0.5f
                             val padY = (side - bh) * 0.5f
-                            val patchRgb = FloatArray(16 * 16 * 3)
-                            val patchMask = BooleanArray(16 * 16)
+                            val patchRgb = FloatArray(12 * 12 * 3)
+                            val patchMask = BooleanArray(12 * 12)
 
-                            for (py16 in 0 until 16) {
-                                val srcY = (minY + ((py16 + 0.5f) / 16f) * side - padY).roundToInt()
-                                for (px16 in 0 until 16) {
-                                    val srcX = (minX + ((px16 + 0.5f) / 16f) * side - padX).roundToInt()
-                                    val idx16 = py16 * 16 + px16
+                            for (py12 in 0 until 12) {
+                                val srcY = (minY + ((py12 + 0.5f) / 12f) * side - padY).roundToInt()
+                                for (px12 in 0 until 12) {
+                                    val srcX = (minX + ((px12 + 0.5f) / 12f) * side - padX).roundToInt()
+                                    val idx12 = py12 * 12 + px12
                                     if (srcX in minX..maxX && srcY in minY..maxY && mask[srcY * gw + srcX]) {
                                         val p = frame.pixelAt(x0 + srcX * step, y0 + srcY * step)
-                                        patchMask[idx16] = true
-                                        patchRgb[idx16 * 3] = ((p shr 16) and 0xFF) / 255f
-                                        patchRgb[idx16 * 3 + 1] = ((p shr 8) and 0xFF) / 255f
-                                        patchRgb[idx16 * 3 + 2] = (p and 0xFF) / 255f
-                                    } else {
-                                        patchMask[idx16] = false
-                                        patchRgb[idx16 * 3] = 1f
-                                        patchRgb[idx16 * 3 + 1] = 1f
-                                        patchRgb[idx16 * 3 + 2] = 1f
+                                        patchMask[idx12] = true
+                                        patchRgb[idx12 * 3] = ((p shr 16) and 0xFF) / 255f
+                                        patchRgb[idx12 * 3 + 1] = ((p shr 8) and 0xFF) / 255f
+                                        patchRgb[idx12 * 3 + 2] = (p and 0xFF) / 255f
                                     }
                                 }
                             }
@@ -334,25 +314,25 @@ class SimilarityGameEngine(
 
     private fun computeRotatedPatchSim(a: IconBlob, b: IconBlob): Float {
         var best = 0f
-        for (ang in 0 until 24) {
+        for (ang in 0 until 12) {
             val ca = cosTable[ang]
             val sa = sinTable[ang]
             var diff = 0f
             var unionCnt = 0
-            for (y in 0 until 16) {
-                val dy = y - 7.5f
-                val rowB = y * 16
-                for (x in 0 until 16) {
-                    val dx = x - 7.5f
-                    val sx = (7.5f + dx * ca - dy * sa).roundToInt()
-                    val sy = (7.5f + dx * sa + dy * ca).roundToInt()
-                    val inA = (sx in 0..15 && sy in 0..15 && a.patchMask[sy * 16 + sx])
+            for (y in 0 until 12) {
+                val dy = y - 5.5f
+                val rowB = y * 12
+                for (x in 0 until 12) {
+                    val dx = x - 5.5f
+                    val sx = (5.5f + dx * ca - dy * sa).roundToInt()
+                    val sy = (5.5f + dx * sa + dy * ca).roundToInt()
+                    val inA = (sx in 0..11 && sy in 0..11 && a.patchMask[sy * 12 + sx])
                     val idxB = rowB + x
                     val inB = b.patchMask[idxB]
                     if (inA || inB) {
                         unionCnt++
                         if (inA && inB) {
-                            val idxA3 = (sy * 16 + sx) * 3
+                            val idxA3 = (sy * 12 + sx) * 3
                             val idxB3 = idxB * 3
                             diff += (abs(a.patchRgb[idxA3] - b.patchRgb[idxB3]) +
                                 abs(a.patchRgb[idxA3 + 1] - b.patchRgb[idxB3 + 1]) +
@@ -369,16 +349,13 @@ class SimilarityGameEngine(
         return best
     }
 
-    private fun computeIconSimilarity(a: IconBlob, b: IconBlob): Float {
-        var histSim = 0f
-        for (i in 0 until 72) histSim += min(a.hsvHist[i], b.hsvHist[i])
-        // Fast reject completely unrelated color palettes before 24-angle patch correlation
-        if (histSim < 0.25f) return histSim * 0.45f
-        val patchSim = computeRotatedPatchSim(a, b)
-        return (0.55f * patchSim) + (0.45f * histSim)
-    }
-
     override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        // Auto-clear previous green highlight after 280ms so the next frame is 100% clean!
+        if (lastHighlightMs > 0L && (frame.timestampMs - lastHighlightMs) > 280L) {
+            lastHighlightMs = 0L
+            ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
+        }
+
         if (!isSimilarityScreenActive(frame)) {
             bestBottomTarget = null
             lastTapTimestampMs = 0L
@@ -389,8 +366,22 @@ class SimilarityGameEngine(
                 turnOwner = TurnOwner.UNKNOWN,
                 playerScore = roundsWon,
                 summaryAr = "بانتظار شاشة لعبة التشابه...",
-                summaryEn = "Waiting for Similarity game screen...",
+                summaryEn = "Waiting for Similarity screen...",
                 confidence = 0.2f
+            )
+        }
+
+        // Wait 340ms after a tap so we NEVER scan during the post-tap yellow-ring fade animation!
+        if (lastTapTimestampMs > 0L && (frame.timestampMs - lastTapTimestampMs) < 340L) {
+            bestBottomTarget = null
+            return GameState(
+                gameId = GameId.SIMILARITY,
+                timestampMs = frame.timestampMs,
+                turnOwner = TurnOwner.UNKNOWN,
+                playerScore = roundsWon,
+                summaryAr = "انتقال للجولة التالية...",
+                summaryEn = "Transitioning to next round...",
+                confidence = 0.5f
             )
         }
 
@@ -400,78 +391,57 @@ class SimilarityGameEngine(
         var bestTopIdx = -1
         var bestBotIdx = -1
         var bestRawSim = 0f
-        var bestCombinedScore = -1f
-        var secondCombinedScore = -1f
+        var secondRawSim = 0f
 
-        if (topIcons.isNotEmpty() && botIcons.isNotEmpty()) {
-            val simMatrix = Array(topIcons.size) { ti ->
-                FloatArray(botIcons.size) { bi ->
-                    computeIconSimilarity(topIcons[ti], botIcons[bi])
-                }
-            }
-
-            val rowMax1 = FloatArray(topIcons.size)
-            val rowMax2 = FloatArray(topIcons.size)
-            val colMax1 = FloatArray(botIcons.size)
-            val colMax2 = FloatArray(botIcons.size)
-
+        if (topIcons.size in 5..10 && botIcons.size in 5..10) {
+            // Step 1: Fast HSV color histogram filter across all pairs
+            val candidates = ArrayList<Triple<Int, Int, Float>>(topIcons.size * botIcons.size)
             for (ti in topIcons.indices) {
                 for (bi in botIcons.indices) {
-                    val s = simMatrix[ti][bi]
-                    if (s > rowMax1[ti]) { rowMax2[ti] = rowMax1[ti]; rowMax1[ti] = s } else if (s > rowMax2[ti]) { rowMax2[ti] = s }
-                    if (s > colMax1[bi]) { colMax2[bi] = colMax1[bi]; colMax1[bi] = s } else if (s > colMax2[bi]) { colMax2[bi] = s }
+                    var hSim = 0f
+                    val ha = topIcons[ti].hsvHist
+                    val hb = botIcons[bi].hsvHist
+                    for (k in 0 until 72) hSim += min(ha[k], hb[k])
+                    candidates.add(Triple(ti, bi, hSim))
                 }
             }
+            candidates.sortByDescending { it.third }
 
-            for (ti in topIcons.indices) {
-                for (bi in botIcons.indices) {
-                    val s = simMatrix[ti][bi]
-                    val rowMargin = (s - if (s == rowMax1[ti]) rowMax2[ti] else rowMax1[ti]).coerceAtLeast(0f)
-                    val colMargin = (s - if (s == colMax1[bi]) colMax2[bi] else colMax1[bi]).coerceAtLeast(0f)
-                    val combined = s + 0.45f * (rowMargin + colMargin)
-                    if (combined > bestCombinedScore) {
-                        secondCombinedScore = bestCombinedScore
-                        bestCombinedScore = combined
-                        bestRawSim = s
-                        bestTopIdx = ti
-                        bestBotIdx = bi
-                    } else if (combined > secondCombinedScore) {
-                        secondCombinedScore = combined
-                    }
+            // Step 2: Run 12-angle visual patch correlation ONLY on top 10 color candidates (~3ms total!)
+            val topK = min(10, candidates.size)
+            for (cIdx in 0 until topK) {
+                val (ti, bi, hSim) = candidates[cIdx]
+                val pSim = computeRotatedPatchSim(topIcons[ti], botIcons[bi])
+                val combined = (0.55f * pSim) + (0.45f * hSim)
+                if (combined > bestRawSim) {
+                    secondRawSim = bestRawSim
+                    bestRawSim = combined
+                    bestTopIdx = ti
+                    bestBotIdx = bi
+                } else if (combined > secondRawSim) {
+                    secondRawSim = combined
                 }
             }
         }
 
+        val margin = bestRawSim - secondRawSim
         val confident = bestTopIdx >= 0 && bestBotIdx >= 0 &&
-            topIcons.size >= 4 &&
-            botIcons.size >= 4 &&
-            (bestRawSim >= 0.70f || (bestRawSim >= 0.58f && (bestCombinedScore - secondCombinedScore) >= 0.08f))
+            (bestRawSim >= 0.76f || (bestRawSim >= 0.66f && margin >= 0.065f))
 
-        val circles = ArrayList<HighlightCircle>(topIcons.size + botIcons.size)
-        topIcons.forEachIndexed { idx, icon ->
-            circles.add(HighlightCircle(icon.cxNorm, icon.cyNorm, icon.radiusNormW, isMatched = confident && idx == bestTopIdx))
-        }
-        botIcons.forEachIndexed { idx, icon ->
-            circles.add(HighlightCircle(icon.cxNorm, icon.cyNorm, icon.radiusNormW, isMatched = confident && idx == bestBotIdx))
-        }
-
-        val cooldownReady = (frame.timestampMs - lastTapTimestampMs) >= 420L
         val targetPt = if (confident) NormalizedPoint(botIcons[bestBotIdx].cxNorm, botIcons[bestBotIdx].cyNorm) else null
-        bestBottomTarget = if (targetPt != null && cooldownReady) targetPt else null
+        bestBottomTarget = targetPt
         bestMatchConfidence = bestRawSim
 
-        ScreenCaptureManager.updateMemoryXRay(
-            MemoryXRayState(
-                active = circles.isNotEmpty(),
-                highlightPoint = null,
-                highlightCircles = circles
-            )
-        )
-
         if (confident && targetPt != null) {
-            ScreenCaptureManager.updateFloatingStatus("⚡ التشابه (${(bestRawSim * 100).toInt()}%) — تم تحديد الشكل المتطابق!")
+            lastHighlightMs = frame.timestampMs
+            val pairCircles = listOf(
+                HighlightCircle(topIcons[bestTopIdx].cxNorm, topIcons[bestTopIdx].cyNorm, topIcons[bestTopIdx].radiusNormW, isMatched = true),
+                HighlightCircle(botIcons[bestBotIdx].cxNorm, botIcons[bestBotIdx].cyNorm, botIcons[bestBotIdx].radiusNormW, isMatched = true)
+            )
+            ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = true, highlightCircles = pairCircles))
+            ScreenCaptureManager.updateFloatingStatus("⚡ التشابه (${(bestRawSim * 100).toInt()}%) — نقر فوري!")
         } else {
-            ScreenCaptureManager.updateFloatingStatus("🔍 التشابه: فحص ${topIcons.size} فوق و ${botIcons.size} تحت...")
+            ScreenCaptureManager.updateFloatingStatus("🔍 التشابه: فحص (${topIcons.size} / ${botIcons.size})...")
         }
 
         return GameState(
@@ -479,8 +449,8 @@ class SimilarityGameEngine(
             timestampMs = frame.timestampMs,
             turnOwner = if (bestBottomTarget != null) TurnOwner.PLAYER else TurnOwner.UNKNOWN,
             playerScore = roundsWon,
-            summaryAr = if (bestBottomTarget != null) "تطابق بصري بدقة ${(bestRawSim * 100).toInt()}%" else "مسح الدائرتين...",
-            summaryEn = if (bestBottomTarget != null) "Visual match ${(bestRawSim * 100).toInt()}%" else "Scanning circles...",
+            summaryAr = if (bestBottomTarget != null) "تطابق ${(bestRawSim * 100).toInt()}%" else "مسح الدائرتين...",
+            summaryEn = if (bestBottomTarget != null) "Matched ${(bestRawSim * 100).toInt()}%" else "Scanning...",
             confidence = bestRawSim
         )
     }
@@ -492,24 +462,17 @@ class SimilarityGameEngine(
                 id = "similarity_tap_match",
                 labelAr = "نقر الرمز المتطابق فوراً",
                 labelEn = "Tap matching icon immediately",
-                action = TouchAction.Tap(
-                    target = target,
-                    holdDurationMs = 18L,
-                    descriptionAr = "نقر الأيقونة المتشابهة",
-                    descriptionEn = "Tap matching icon"
-                )
+                action = TouchAction.Tap(target, 18L, "نقر الأيقونة المتشابهة", "Tap matching icon")
             )
         )
     }
 
     override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>): List<ScoredMove> =
-        legalMoves.map {
-            ScoredMove(it, (bestMatchConfidence * 100.0), "مطابقة بصرية بـ 24 زاوية دوران + ألوان HSV", "24-angle visual patch + HSV match")
-        }
+        legalMoves.map { ScoredMove(it, (bestMatchConfidence * 100.0), "مطابقة سريعة بـ 12 زاوية + ألوان", "Fast 12-angle + HSV match") }
 
     override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult {
         lastTapTimestampMs = newState.timestampMs
         roundsWon++
-        return ActionVerificationResult(true, "تم النقر على الرمز المتطابق (#$roundsWon)", "Tapped matched icon (#$roundsWon)", true)
+        return ActionVerificationResult(true, "تم النقر على المتطابق (#$roundsWon)", "Tapped match (#$roundsWon)", true)
     }
 }

@@ -117,6 +117,8 @@ class MemoryGameEngine(
     private val thumbnailWhiteScores = mutableMapOf<Int, Float>()
     private val thumbnailFirstSeenMs = mutableMapOf<Int, Long>()
     private val collectedStreak = IntArray(TOTAL_CARDS)
+    private val openStreak = IntArray(TOTAL_CARDS)
+    private val prevOpenSig = arrayOfNulls<VisualSignature>(TOTAL_CARDS)
     var xRayVisualOnlyMode: Boolean = true
 
     override fun resetState() {
@@ -143,6 +145,8 @@ class MemoryGameEngine(
         thumbnailWhiteScores.clear()
         thumbnailFirstSeenMs.clear()
         collectedStreak.fill(0)
+        openStreak.fill(0)
+        prevOpenSig.fill(null)
         ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
     }
 
@@ -290,10 +294,14 @@ class MemoryGameEngine(
 
         val backRef = cardBackReference
         val currentlyRevealed = mutableListOf<Int>()
+        val candidateNewCaptures = mutableListOf<Pair<Int, Float>>()
 
         for (idx in 0 until minOf(TOTAL_CARDS, cellSignatures.size)) {
             val existing = slots[idx]
-            if (existing.status == CardSlotStatus.COLLECTED) continue
+            if (existing.status == CardSlotStatus.COLLECTED) {
+                openStreak[idx] = 0
+                continue
+            }
 
             val sig = cellSignatures[idx]
             val simToBack = backRef?.let { vision.computeSimilarity(sig, it) } ?: 1f
@@ -306,6 +314,7 @@ class MemoryGameEngine(
                 revealedThumbnails.remove(idx)
                 thumbnailWhiteScores.remove(idx)
                 thumbnailFirstSeenMs.remove(idx)
+                openStreak[idx] = 0
                 continue
             }
 
@@ -315,11 +324,14 @@ class MemoryGameEngine(
                 revealedThumbnails.remove(idx)
                 thumbnailWhiteScores.remove(idx)
                 thumbnailFirstSeenMs.remove(idx)
+                openStreak[idx] = 0
                 continue
             }
 
             if (simToBack >= 0.84f) {
                 // Card is face down
+                openStreak[idx] = 0
+                prevOpenSig[idx] = null
                 slots[idx] = existing.copy(
                     status = if (existing.symbolGroupId != null) {
                         CardSlotStatus.KNOWN_FACE_DOWN
@@ -329,7 +341,24 @@ class MemoryGameEngine(
                     lastSignature = sig
                 )
             } else {
-                // Card is face up (revealed)
+                // Card appears face up — verify it is STATIONARY (identical pixels across 2 frames),
+                // NOT a matched card flying upward across the slot!
+                val whiteRatio = computeCardWhiteRatio(frame, calibration.boardRegion, idx)
+                val firstSeen = thumbnailFirstSeenMs[idx]
+                if (whiteRatio >= 0.28f) {
+                    val prev = prevOpenSig[idx]
+                    if (prev != null && vision.computeSimilarity(prev, sig) >= 0.94f) {
+                        openStreak[idx]++
+                    } else {
+                        // First frame seeing this image OR card is still moving/flying -> keep at 1
+                        openStreak[idx] = 1
+                    }
+                    prevOpenSig[idx] = sig
+                } else {
+                    openStreak[idx] = 0
+                    prevOpenSig[idx] = null
+                }
+
                 val groupId = matchOrRegisterSymbol(sig)
                 slots[idx] = existing.copy(
                     status = CardSlotStatus.CURRENTLY_REVEALED,
@@ -338,18 +367,28 @@ class MemoryGameEngine(
                     seenCount = existing.seenCount + 1
                 )
                 currentlyRevealed.add(idx)
-                val firstSeen = thumbnailFirstSeenMs[idx]
-                // Only capture/refine during the first 1100ms after a card opens so our own overlay NEVER overwrites it!
+
+                // Queue for pinning ONLY if stationary for >= 2 consecutive frames (blocks 1-frame flying cards!)
                 val withinCaptureWindow = (firstSeen == null) || ((frame.timestampMs - firstSeen) <= 1300L)
-                if (withinCaptureWindow) {
-                    val whiteRatio = computeCardWhiteRatio(frame, calibration.boardRegion, idx)
+                if (withinCaptureWindow && openStreak[idx] >= 2) {
                     val prevWhite = thumbnailWhiteScores[idx] ?: 0f
-                    if (whiteRatio >= 0.16f && (firstSeen == null || whiteRatio > prevWhite + 0.012f)) {
-                        cropCardThumbnail(frame, calibration.boardRegion, idx)?.let { bmp ->
-                            revealedThumbnails[idx] = bmp
-                            thumbnailWhiteScores[idx] = whiteRatio
-                            if (firstSeen == null) thumbnailFirstSeenMs[idx] = frame.timestampMs
-                        }
+                    if (firstSeen == null || whiteRatio > prevWhite + 0.012f) {
+                        candidateNewCaptures.add(idx to whiteRatio)
+                    }
+                }
+            }
+        }
+
+        // In Memory at most 2 cards can ever be newly opened simultaneously.
+        // If 3+ previously-unseen slots suddenly trigger on the same frame, it's a flying pair animation -> ignore!
+        val brandNewCount = candidateNewCaptures.count { !revealedThumbnails.containsKey(it.first) }
+        if (brandNewCount <= 2) {
+            for ((idx, whiteRatio) in candidateNewCaptures) {
+                cropCardThumbnail(frame, calibration.boardRegion, idx)?.let { bmp ->
+                    revealedThumbnails[idx] = bmp
+                    thumbnailWhiteScores[idx] = whiteRatio
+                    if (thumbnailFirstSeenMs[idx] == null) {
+                        thumbnailFirstSeenMs[idx] = frame.timestampMs
                     }
                 }
             }
