@@ -45,6 +45,7 @@ class ConnectFourGameEngine(
 
     // 0 = empty, 1 = player, 2 = opponent
     private val grid = Array(ROWS) { IntArray(COLS) }
+    private var lastDropMs: Long = 0L
 
     override fun resetState() {
         for (r in 0 until ROWS) grid[r].fill(0)
