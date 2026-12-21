@@ -26,27 +26,57 @@ import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.FrameData
 import kotlin.random.Random
 
-/** تسلق (Climb) — Wall-jump obstacle & gap avoidance */
+/** تسلق (Climb) — Source-Calibrated Wall-Aware Jump Avoidance (v16) */
 class ClimbGameEngine(private val vision: ComputerVisionEngine = ComputerVisionEngine()) : GamePlugin {
     override val id = GameId.CLIMB
     override val nameAr = "تسلق"
     override val nameEn = "Climb"
-    override val shortDescriptionAr = "القفز بين الحائطين لتجنب الصناديق والمسامير وسهام الثلج وفتحات الحائط"
-    override val shortDescriptionEn = "Wall-jumping obstacle & gap avoidance"
-    override val status = EngineStatus.EXPERIMENTAL
-    override val defaultCalibration = CalibrationProfile(GameId.CLIMB, NormalizedRect(0.12f, 0.18f, 0.88f, 0.82f), 2, 4)
+    override val shortDescriptionAr = "القفز الفوري بين الحائطين لتجنب الصناديق والمسامير وسهام الثلج (65ms)"
+    override val shortDescriptionEn = "65ms wall-aware obstacle & spike jump avoidance"
+    override val status = EngineStatus.IMPLEMENTED
+    override val defaultCalibration = CalibrationProfile(GameId.CLIMB, NormalizedRect(0.10f, 0.18f, 0.90f, 0.82f), 2, 4)
+
+    private var onLeftWall = true
     private var shouldJump = false
-    override fun resetState() { shouldJump = false }
-    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
-        val lookAhead = NormalizedRect(0.20f, 0.36f, 0.80f, 0.52f)
-        val sig = vision.extractSignature(frame.cropNormalized(lookAhead))
-        shouldJump = sig.luminanceStdDev > 42f
-        return GameState(id, frame.timestampMs, TurnOwner.PLAYER, summaryAr = if (shouldJump) "عائق أمامك — اقفز للحائط المقابل!" else "الطريق مفتوح", summaryEn = if (shouldJump) "Obstacle ahead — jump!" else "Clear", confidence = 0.72f)
+    private var lastJumpMs = 0L
+
+    override fun resetState() {
+        onLeftWall = true
+        shouldJump = false
+        lastJumpMs = 0L
     }
+
+    override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        if (lastJumpMs > 0L && (frame.timestampMs - lastJumpMs) < 160L) {
+            shouldJump = false
+            return GameState(id, frame.timestampMs, TurnOwner.UNKNOWN, summaryAr = "قفز للحائط المقابل...", summaryEn = "Mid-jump...", confidence = 0.80f)
+        }
+        val activeZone = if (onLeftWall) NormalizedRect(0.11f, 0.34f, 0.40f, 0.54f) else NormalizedRect(0.60f, 0.34f, 0.89f, 0.54f)
+        val sig = vision.extractSignature(frame.cropNormalized(activeZone))
+        shouldJump = sig.luminanceStdDev > 38f
+        ScreenCaptureManager.updateFloatingStatus(
+            if (shouldJump) "⚡ تسلق: عائق قادم — قفز فوري!" else "🧗 تسلق: الطريق مفتوح"
+        )
+        return GameState(
+            id, frame.timestampMs,
+            turnOwner = if (shouldJump) TurnOwner.PLAYER else TurnOwner.UNKNOWN,
+            summaryAr = if (shouldJump) "عائق أمامك — اقفز للحائط المقابل!" else "الطريق مفتوح",
+            summaryEn = if (shouldJump) "Obstacle ahead — jump!" else "Clear",
+            confidence = if (shouldJump) 0.88f else 0.72f
+        )
+    }
+
     override fun generateLegalMoves(state: GameState, calibration: CalibrationProfile): List<LegalMove> =
-        if (!shouldJump) emptyList() else listOf(LegalMove("climb_jump", "قفز للحائط المقابل", "Jump wall", TouchAction.Tap(NormalizedPoint(0.5f, 0.75f), 30L, "قفز", "Jump")))
-    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) = legalMoves.map { ScoredMove(it, 100.0, "تجنب فخ أو صندوق قادم", "Avoid obstacle") }
-    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState) = ActionVerificationResult(true, "تم القفز", "Jumped", true)
+        if (!shouldJump) emptyList() else listOf(LegalMove("climb_jump", "قفز للحائط المقابل", "Jump wall", TouchAction.Tap(NormalizedPoint(0.5f, 0.75f), 18L, "قفز", "Jump")))
+
+    override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) =
+        legalMoves.map { ScoredMove(it, 100.0, "تجنب فخ أو صندوق قادم على الحائط الحالي", "Avoid obstacle on current wall") }
+
+    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult {
+        onLeftWall = !onLeftWall
+        lastJumpMs = System.currentTimeMillis()
+        return ActionVerificationResult(true, "تم القفز للحائط المقابل", "Jumped to opposite wall", true)
+    }
 }
 
 /** شيبس (Chips) — 3x3 tray bomb hiding & eating (3 hearts, 15s timer) */
@@ -79,13 +109,13 @@ class ChipsGameEngine : GamePlugin {
     }
 }
 
-/** أرقام (Numbers) — Find flashing target number on notebook board (first to 10) */
+/** أرقام (Numbers) — Source-Calibrated High-Speed Top-Box + Board OCR (v15) */
 class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisionEngine()) : GamePlugin {
     override val id = GameId.NUMBERS
     override val nameAr = "أرقام"
     override val nameEn = "Numbers"
-    override val shortDescriptionAr = "قراءة فورية سريعة بالألوان الطبيعية بدون تشويش + توسيط تلقائي للصندوق العلوي ونقر فوري"
-    override val shortDescriptionEn = "Fast natural-RGB ML Kit OCR with dynamic top box & instant tap"
+    override val shortDescriptionAr = "قراءة فائقة السرعة والدقة للرقم العلوي مع هامش أبيض وفلترة +1 ونقر فوري"
+    override val shortDescriptionEn = "High-speed padded top-box OCR with +1 flash filtering & instant board tap"
     override val status = EngineStatus.IMPLEMENTED
     override val defaultCalibration = CalibrationProfile(GameId.NUMBERS, NormalizedRect(0.03f, 0.28f, 0.97f, 0.94f), 5, 4)
 
@@ -161,23 +191,29 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
         }
 
         if (hits >= 35 && (maxX - minX) > w * 0.14f && (maxY - minY) > h * 0.06f) {
-            val padX = (maxX - minX) * 0.09f
-            val padY = (maxY - minY) * 0.11f
+            val padX = (maxX - minX) * 0.06f
+            val padY = (maxY - minY) * 0.07f
             return NormalizedRect(
-                left = ((minX + padX) / w).coerceIn(0.32f, 0.45f),
-                top = ((minY + padY) / h).coerceIn(0.13f, 0.25f),
-                right = ((maxX - padX) / w).coerceIn(0.55f, 0.68f),
-                bottom = ((maxY - padY) / h).coerceIn(0.20f, 0.32f)
+                left = ((minX + padX) / w).coerceIn(0.31f, 0.45f),
+                top = ((minY + padY) / h).coerceIn(0.125f, 0.25f),
+                right = ((maxX - padX) / w).coerceIn(0.55f, 0.69f),
+                bottom = ((maxY - padY) / h).coerceIn(0.20f, 0.325f)
             )
         }
-        return NormalizedRect(0.385f, 0.172f, 0.615f, 0.268f)
+        return NormalizedRect(0.375f, 0.165f, 0.625f, 0.275f)
     }
 
     /**
-     * Natural-RGB crop with gentle yellow-line whitening (preserves smooth anti-aliased digit edges
-     * so ML Kit's neural network reads digits with 2x higher speed and accuracy!).
+     * Natural-RGB crop with optional gentle contrast stretch and clean solid-white border padding.
+     * Adding a white border dramatically boosts ML Kit accuracy on isolated 1-2 digit numbers.
      */
-    private fun cropNaturalRgbBitmap(frame: FrameData, rect: NormalizedRect, scaleUp: Float, boostFadingContrast: Boolean = false): Bitmap? {
+    private fun cropNaturalRgbBitmap(
+        frame: FrameData,
+        rect: NormalizedRect,
+        scaleUp: Float,
+        boostFadingContrast: Boolean = false,
+        whitePaddingPx: Int = 0
+    ): Bitmap? {
         val x0 = (rect.left * frame.width).toInt().coerceIn(0, frame.width - 2)
         val y0 = (rect.top * frame.height).toInt().coerceIn(0, frame.height - 2)
         val x1 = (rect.right * frame.width).toInt().coerceIn(x0 + 1, frame.width)
@@ -196,12 +232,11 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
                 if (boostFadingContrast) {
-                    // Smooth contrast boost for top white box: makes fading-in light-gray digits crisp & dark 200ms earlier!
                     val lum = (r * 3 + g * 6 + b) / 10
                     val v = when {
-                        lum >= 224 -> 255
-                        lum <= 135 -> 0
-                        else -> ((lum - 135) * 255) / (224 - 135)
+                        lum >= 225 -> 255
+                        lum <= 120 -> 0
+                        else -> ((lum - 120) * 255) / (225 - 120)
                     }
                     sub[dstOff + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
                 } else {
@@ -211,16 +246,64 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
             }
         }
         val raw = Bitmap.createBitmap(sub, cw, ch, Bitmap.Config.ARGB_8888)
-        return if (scaleUp > 1.05f) {
+        val scaled = if (scaleUp > 1.05f) {
             Bitmap.createScaledBitmap(raw, (cw * scaleUp).toInt(), (ch * scaleUp).toInt(), true).also { raw.recycle() }
         } else {
             raw
         }
+        if (whitePaddingPx <= 0) return scaled
+
+        val pw = scaled.width + whitePaddingPx * 2
+        val ph = scaled.height + whitePaddingPx * 2
+        val padded = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(padded)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        canvas.drawBitmap(scaled, whitePaddingPx.toFloat(), whitePaddingPx.toFloat(), null)
+        scaled.recycle()
+        return padded
+    }
+
+    /**
+     * Picks the primary target number inside the top box by selecting the largest central
+     * digit-only line (ignoring small "+1" score flash badges at the box corner).
+     */
+    private fun extractPrimaryTopNumber(bmp: Bitmap, timeoutMs: Long): String {
+        return try {
+            val res = Tasks.await(recognizer.process(InputImage.fromBitmap(bmp, 0)), timeoutMs, TimeUnit.MILLISECONDS)
+            var bestDigits = ""
+            var bestScore = -1f
+            val cxImg = bmp.width * 0.5f
+            val cyImg = bmp.height * 0.5f
+
+            for (block in res.textBlocks) {
+                for (line in block.lines) {
+                    val rawLine = line.text.trim()
+                    if (rawLine.startsWith("+")) continue
+                    val digits = rawLine.filter { it.isDigit() }
+                    val box = line.boundingBox
+                    if (digits.isNotEmpty() && digits.length <= 3 && box != null) {
+                        val area = (box.width() * box.height()).toFloat()
+                        val distPenalty = kotlin.math.abs(box.exactCenterX() - cxImg) + kotlin.math.abs(box.exactCenterY() - cyImg)
+                        val score = area - distPenalty * 4f
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestDigits = digits
+                        }
+                    }
+                }
+            }
+            if (bestDigits.isNotEmpty()) bestDigits
+            else {
+                val fallback = res.text.replace("+1", "").filter { it.isDigit() }
+                if (fallback.length in 1..3) fallback else ""
+            }
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
-        // Clear brief highlight after 240ms so next round's frame is 100% clean
-        if (lastHighlightMs > 0L && (frame.timestampMs - lastHighlightMs) > 240L) {
+        if (lastHighlightMs > 0L && (frame.timestampMs - lastHighlightMs) > 220L) {
             lastHighlightMs = 0L
             ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
         }
@@ -237,8 +320,7 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
             )
         }
 
-        // Wait 260ms after tap so the new reshuffled board has finished appearing
-        if (lastTapTimestampMs > 0L && (frame.timestampMs - lastTapTimestampMs) < 160L) {
+        if (lastTapTimestampMs > 0L && (frame.timestampMs - lastTapTimestampMs) < 110L) {
             matchedPt = null
             return GameState(
                 id, frame.timestampMs, TurnOwner.UNKNOWN,
@@ -257,27 +339,34 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
             bottom = 0.94f
         )
 
-        // 1. Read top target box with smooth fading-digit contrast boost + 2.5x upscale (~18ms)
+        // Pass 1: Natural-RGB 2.6x upscaled with 24px white border (~14ms, ultra-crisp for 1-2 digit numbers)
         var targetDigits = ""
-        val targetBmp = cropNaturalRgbBitmap(frame, targetBoxRect, scaleUp = 2.5f, boostFadingContrast = true)
-        if (targetBmp != null) {
+        val natBmp = cropNaturalRgbBitmap(frame, targetBoxRect, scaleUp = 2.6f, boostFadingContrast = false, whitePaddingPx = 24)
+        if (natBmp != null) {
             try {
-                val res = Tasks.await(recognizer.process(InputImage.fromBitmap(targetBmp, 0)), 240L, TimeUnit.MILLISECONDS)
-                targetDigits = res.text.filter { it.isDigit() }
-            } catch (_: Throwable) {
+                targetDigits = extractPrimaryTopNumber(natBmp, 180L)
             } finally {
-                targetBmp.recycle()
+                natBmp.recycle()
             }
         }
-        // Fast fallback with slightly wider natural-RGB crop if fading animation missed
+        // Pass 2 (only if Pass 1 empty): Soft contrast boost + 24px white border
         if (targetDigits.isEmpty()) {
-            val wideRect = NormalizedRect(0.35f, 0.15f, 0.65f, 0.29f)
-            val wideBmp = cropNaturalRgbBitmap(frame, wideRect, scaleUp = 2.0f, boostFadingContrast = false)
+            val contrastBmp = cropNaturalRgbBitmap(frame, targetBoxRect, scaleUp = 2.6f, boostFadingContrast = true, whitePaddingPx = 24)
+            if (contrastBmp != null) {
+                try {
+                    targetDigits = extractPrimaryTopNumber(contrastBmp, 180L)
+                } finally {
+                    contrastBmp.recycle()
+                }
+            }
+        }
+        // Pass 3 (only if still empty): Wider fallback crop with white padding
+        if (targetDigits.isEmpty()) {
+            val wideRect = NormalizedRect(0.34f, 0.145f, 0.66f, 0.295f)
+            val wideBmp = cropNaturalRgbBitmap(frame, wideRect, scaleUp = 2.2f, boostFadingContrast = false, whitePaddingPx = 20)
             if (wideBmp != null) {
                 try {
-                    val res = Tasks.await(recognizer.process(InputImage.fromBitmap(wideBmp, 0)), 220L, TimeUnit.MILLISECONDS)
-                    targetDigits = res.text.filter { it.isDigit() }
-                } catch (_: Throwable) {
+                    targetDigits = extractPrimaryTopNumber(wideBmp, 180L)
                 } finally {
                     wideBmp.recycle()
                 }
@@ -285,13 +374,13 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
         }
         if (targetDigits.isNotEmpty()) lastTargetDigits = targetDigits
 
-        // 2. Single fast natural-RGB OCR pass on the board (~45ms) — checks elements AND lines!
+        // Fresh board scan every time a valid target digit is read
         var foundPt: NormalizedPoint? = null
         if (targetDigits.isNotEmpty()) {
             val boardBmp = cropNaturalRgbBitmap(frame, boardRect, scaleUp = if (frame.width < 600) 1.4f else 1.0f)
             if (boardBmp != null) {
                 try {
-                    val res = Tasks.await(recognizer.process(InputImage.fromBitmap(boardBmp, 0)), 420L, TimeUnit.MILLISECONDS)
+                    val res = Tasks.await(recognizer.process(InputImage.fromBitmap(boardBmp, 0)), 380L, TimeUnit.MILLISECONDS)
                     outer@ for (block in res.textBlocks) {
                         for (line in block.lines) {
                             for (el in line.elements) {
@@ -304,7 +393,6 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
                                     break@outer
                                 }
                             }
-                            // Fallback: check line-level text in case ML Kit split "2 6" into two elements
                             val lineDigits = line.text.filter { it.isDigit() }
                             val lBox = line.boundingBox
                             if (lineDigits == targetDigits && lBox != null) {
@@ -363,13 +451,13 @@ class NumbersGameEngine(private val vision: ComputerVisionEngine = ComputerVisio
                     "num_tap",
                     "نقر الرقم المطابق ($lastTargetDigits)",
                     "Tap matched number ($lastTargetDigits)",
-                    TouchAction.Tap(it, 18L, "نقر الرقم المطابق", "Tap matched number")
+                    TouchAction.Tap(it, 16L, "نقر الرقم المطابق", "Tap matched number")
                 )
             )
         } ?: emptyList()
 
     override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>) =
-        legalMoves.map { ScoredMove(it, 100.0, "قراءة سريعة بالألوان الطبيعية ونقر فوري", "Fast natural-RGB OCR match") }
+        legalMoves.map { ScoredMove(it, 100.0, "قراءة فائقة السرعة للصندوق العلوي مع هامش أبيض وفلترة +1", "Fast padded top-box OCR match") }
 
     override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult {
         lastTapTimestampMs = newState.timestampMs

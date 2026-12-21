@@ -65,7 +65,7 @@ enum class CaptureQuality(val scaleFactor: Float, val labelAr: String, val label
 }
 
 /**
- * Device-independent normalized rectangle [0.0..1.0] so game layouts work across
+ * Device-independent normalized rectangle (0.0..1.0) so game layouts work across
  * Samsung Galaxy Note 9 resolutions (1080x2220 / 1440x2960) and orientations.
  */
 data class NormalizedRect(

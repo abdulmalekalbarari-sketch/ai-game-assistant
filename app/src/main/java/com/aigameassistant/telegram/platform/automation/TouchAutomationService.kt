@@ -24,14 +24,16 @@ data class TouchExecutionResult(
 
 /**
  * Authorized Android AccessibilityService for executing taps, swipes, long presses,
- * and 20-stroke dual-wave multi-touch bursts (2 waves x 10 simultaneous fingers = 20 taps in 18ms)
- * via standard GestureDescription APIs (Android 7.0+ / Galaxy Note 9 Android 10 compatible).
+ * and anti-freeze non-stacking multi-touch bursts (up to 10 native simultaneous fingers on Galaxy Note 9)
+ * via standard GestureDescription APIs (Android 7.0+ / Android 10 compatible).
  *
  * Privacy guarantee: canRetrieveWindowContent="false" in XML config — never reads Telegram chats.
  */
 class TouchAutomationService : AccessibilityService() {
 
     private val emergencyStop = AtomicBoolean(false)
+    // Prevents overlapping dispatchGesture queues from freezing Android 10 input dispatcher
+    private val isDispatching = AtomicBoolean(false)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -45,12 +47,14 @@ class TouchAutomationService : AccessibilityService() {
 
     override fun onInterrupt() {
         emergencyStop.set(true)
+        isDispatching.set(false)
     }
 
     override fun onDestroy() {
         if (instance === this) {
             instance = null
         }
+        isDispatching.set(false)
         _isConnected.value = false
         super.onDestroy()
     }
@@ -67,6 +71,21 @@ class TouchAutomationService : AccessibilityService() {
         if (emergencyStop.get()) {
             return TouchExecutionResult(completed = false, interrupted = true, message = "Emergency stop active")
         }
+        if (!isDispatching.compareAndSet(false, true)) {
+            // Another gesture is still in flight — skip cleanly instead of stacking & freezing the phone!
+            return TouchExecutionResult(completed = false, interrupted = false, message = "Gesture already in flight")
+        }
+        return try {
+            executeInternal(action, extraDelayMs)
+        } finally {
+            isDispatching.set(false)
+        }
+    }
+
+    private suspend fun executeInternal(action: TouchAction, extraDelayMs: Long): TouchExecutionResult {
+        if (emergencyStop.get()) {
+            return TouchExecutionResult(completed = false, interrupted = true, message = "Emergency stop active")
+        }
         val isTurboMulti = action is TouchAction.MultiTap || action is TouchAction.Sequence
         if (extraDelayMs > 0L && !isTurboMulti) delay(extraDelayMs)
 
@@ -80,17 +99,18 @@ class TouchAutomationService : AccessibilityService() {
                 TouchExecutionResult(completed = true, message = "Waited ${action.durationMs}ms")
             }
             is TouchAction.Sequence -> {
-                for ((index, step) in action.steps.withIndex()) {
+                val safeSteps = action.steps.take(12)
+                for ((index, step) in safeSteps.withIndex()) {
                     if (emergencyStop.get()) {
                         return TouchExecutionResult(completed = false, interrupted = true, message = "Sequence interrupted")
                     }
-                    val res = executeAction(step, 0L)
+                    val res = executeInternal(step, 0L)
                     if (!res.completed) return res
-                    if (index < action.steps.lastIndex && action.delayBetweenStepsMs > 0L) {
+                    if (index < safeSteps.lastIndex && action.delayBetweenStepsMs > 0L) {
                         delay(action.delayBetweenStepsMs)
                     }
                 }
-                TouchExecutionResult(completed = true, message = "Sequence completed (${action.steps.size} steps)")
+                TouchExecutionResult(completed = true, message = "Sequence completed (${safeSteps.size} steps)")
             }
         }
     }
@@ -110,20 +130,14 @@ class TouchAutomationService : AccessibilityService() {
     ): TouchExecutionResult {
         if (points.isEmpty()) return TouchExecutionResult(completed = true, message = "Empty multi-tap")
         val (w, h) = getCurrentScreenDimensions()
-        // Android GestureDescription allows up to 20 strokes; Galaxy Note 9 digitizer handles 10 simultaneous fingers.
-        // Packing 2 waves x 10 fingers delivers 20 taps inside ONE single 18ms gesture!
-        val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtMost(20)
-        val safeDuration = durationMs.coerceAtLeast(6L)
+        // Cap at 10 simultaneous fingers (native Galaxy Note 9 digitizer limit) to prevent Android 10 lag/freeze.
+        val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtMost(10)
+        val safeDuration = durationMs.coerceAtLeast(10L)
         val builder = GestureDescription.Builder()
         points.take(maxStrokes).forEachIndexed { idx, pt ->
             val (px, py) = pt.toPixel(w, h)
             val path = Path().apply { moveTo(px, py) }
-            val waveIndex = idx / 10
-            val startTime = if (staggerMs > 0L) {
-                (idx * staggerMs).coerceAtLeast(0L)
-            } else {
-                waveIndex * (safeDuration + 1L)
-            }
+            val startTime = if (staggerMs > 0L) (idx * staggerMs).coerceAtLeast(0L) else 0L
             builder.addStroke(GestureDescription.StrokeDescription(path, startTime, safeDuration))
         }
         return dispatchAndAwait(builder.build())
@@ -146,6 +160,9 @@ class TouchAutomationService : AccessibilityService() {
     }
 
     private suspend fun dispatchAndAwait(gesture: GestureDescription): TouchExecutionResult {
+        if (emergencyStop.get()) {
+            return TouchExecutionResult(completed = false, interrupted = true, message = "Emergency stop active")
+        }
         val deferred = CompletableDeferred<TouchExecutionResult>()
         val accepted = dispatchGesture(
             gesture,

@@ -12,6 +12,7 @@ import com.aigameassistant.telegram.domain.model.ScoredMove
 import com.aigameassistant.telegram.domain.model.TouchAction
 import com.aigameassistant.telegram.domain.model.TurnOwner
 import com.aigameassistant.telegram.domain.plugin.GamePlugin
+import com.aigameassistant.telegram.platform.capture.ScreenCaptureManager
 import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.DominantColor
 import com.aigameassistant.telegram.vision.FrameData
@@ -100,6 +101,9 @@ class ConnectFourGameEngine(
     }
 
     override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
+        if (lastDropMs > 0L && (frame.timestampMs - lastDropMs) < 900L) {
+            return GameState(id, frame.timestampMs, TurnOwner.UNKNOWN, summaryAr = "انتظار سقوط القرص...", summaryEn = "Waiting for disc drop...", confidence = 0.6f)
+        }
         val cells = vision.computeGridCells(frame.width, frame.height, calibration.boardRegion, COLS, ROWS, calibration.cellPaddingRatio)
         for (r in 0 until ROWS) {
             for (c in 0 until COLS) {
@@ -177,8 +181,11 @@ class ConnectFourGameEngine(
         }.sortedByDescending { it.score }
     }
 
-    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult =
-        ActionVerificationResult(true, "تم إسقاط القرص في كونكت فور", "Connect Four disc dropped", true)
+    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult {
+        lastDropMs = System.currentTimeMillis()
+        ScreenCaptureManager.updateFloatingStatus("🔴 4 في صف: تم إسقاط القرص")
+        return ActionVerificationResult(true, "تم إسقاط القرص في العمود المختار", "Disc dropped in selected column", true)
+    }
 
     private fun minimax(b: Array<IntArray>, depth: Int, alpha: Int, beta: Int, maximizing: Boolean): Int {
         if (hasWinner(b, 1)) return 50000 + depth

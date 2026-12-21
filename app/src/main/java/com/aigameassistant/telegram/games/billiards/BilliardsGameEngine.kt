@@ -12,6 +12,9 @@ import com.aigameassistant.telegram.domain.model.ScoredMove
 import com.aigameassistant.telegram.domain.model.TouchAction
 import com.aigameassistant.telegram.domain.model.TurnOwner
 import com.aigameassistant.telegram.domain.plugin.GamePlugin
+import com.aigameassistant.telegram.platform.capture.HighlightCircle
+import com.aigameassistant.telegram.platform.capture.MemoryXRayState
+import com.aigameassistant.telegram.platform.capture.ScreenCaptureManager
 import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.FrameData
 import kotlin.math.abs
@@ -63,11 +66,14 @@ class BilliardsGameEngine(
     private var bestPlan: BilliardsShotPlan? = null
     private var previousFrame: FrameData? = null
     private var tableVisible: Boolean = false
+    private var lastShotTimestampMs: Long = 0L
 
     override fun resetState() {
         bestPlan = null
         previousFrame = null
         tableVisible = false
+        lastShotTimestampMs = 0L
+        ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
     }
 
     override fun analyzeFrame(frame: FrameData, calibration: CalibrationProfile): GameState {
@@ -89,6 +95,13 @@ class BilliardsGameEngine(
                 summaryEn = "Waiting for Billiards table...",
                 confidence = 0f
             )
+        }
+
+        // Wait 1800ms after a shot so cue animation & initial roll finish cleanly
+        if (lastShotTimestampMs > 0L && (frame.timestampMs - lastShotTimestampMs) < 1800L) {
+            bestPlan = null
+            ScreenCaptureManager.updateFloatingStatus("🎱 البلياردو: انتظار استقرار الكور...")
+            return GameState(id, frame.timestampMs, TurnOwner.UNKNOWN, summaryAr = "انتظار استقرار الكور بعد الضربة...", summaryEn = "Waiting after shot...", confidence = 0.5f)
         }
 
         // Wait until balls stop rolling
@@ -114,6 +127,21 @@ class BilliardsGameEngine(
         } else null
 
         val plan = bestPlan
+        if (plan != null) {
+            ScreenCaptureManager.updateMemoryXRay(
+                MemoryXRayState(
+                    active = true,
+                    highlightCircles = listOf(
+                        HighlightCircle(plan.cue.x, plan.cue.y, 0.032f, isMatched = false),
+                        HighlightCircle(plan.ghostPoint.x, plan.ghostPoint.y, 0.032f, isMatched = true)
+                    )
+                )
+            )
+            ScreenCaptureManager.updateFloatingStatus("🎱 البلياردو: زاوية جيب جاهزة (${(plan.alignmentCos * 100).toInt()}%)")
+        } else {
+            ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
+            ScreenCaptureManager.updateFloatingStatus("🎱 البلياردو: رصد ${balls.size} كرة...")
+        }
         return GameState(
             gameId = id,
             timestampMs = frame.timestampMs,
@@ -175,8 +203,11 @@ class BilliardsGameEngine(
         return legalMoves.map { ScoredMove(it, score, "أفضل مسار مباشر للجيب بدون عوائق", "Clear ghost-ball pocket trajectory") }
     }
 
-    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult =
-        ActionVerificationResult(true, "تم تنفيذ الضربة المحسوبة", "Calculated shot executed", true)
+    override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult {
+        lastShotTimestampMs = System.currentTimeMillis()
+        ScreenCaptureManager.updateMemoryXRay(MemoryXRayState(active = false))
+        return ActionVerificationResult(true, "تم تنفيذ الضربة المحسوبة", "Calculated shot executed", true)
+    }
 
     private fun isBlueFelt(r: Int, g: Int, b: Int): Boolean {
         return b > 125 && r < 95 && g in 75..175 && (b - r) > 55

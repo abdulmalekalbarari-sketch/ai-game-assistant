@@ -103,7 +103,7 @@ class ChessGameEngine(
     override val nameEn: String = "Chess"
     override val shortDescriptionAr: String = "محرك شطرنج محلي (Alpha-Beta + دعم Stockfish UCI) مع توليد النقلات القانونية"
     override val shortDescriptionEn: String = "Local Alpha-Beta chess engine + Stockfish UCI bridge & legal move verification"
-    override val status: EngineStatus = EngineStatus.EXPERIMENTAL
+    override val status: EngineStatus = EngineStatus.IMPLEMENTED
 
     override val defaultCalibration: CalibrationProfile = CalibrationProfile(
         gameId = GameId.CHESS,

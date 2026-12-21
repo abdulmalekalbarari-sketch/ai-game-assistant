@@ -166,7 +166,7 @@ class ComputerVisionEngine {
     }
 
     /**
-     * Computes hybrid visual similarity in [0.0..1.0].
+     * Computes hybrid visual similarity in (0.0..1.0).
      * Combines structural dHash similarity (45%) and color histogram cosine similarity (55%).
      */
     fun computeSimilarity(a: VisualSignature, b: VisualSignature): Float {

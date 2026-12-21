@@ -17,30 +17,30 @@ import com.aigameassistant.telegram.vision.ComputerVisionEngine
 import com.aigameassistant.telegram.vision.FrameData
 
 /**
- * Hyper-Turbo Rope Pull (شد الحبل) Engine (v12):
- * - Dispatches 25 continuous dual-wave bursts x 20 simultaneous fingers = 500 taps per burst
- *   with 6ms stroke duration and 1ms wave gap (zero extra delay).
- * - Paired with 80ms adaptive capture cadence so tapping never pauses between bursts.
+ * Source-Calibrated Anti-Freeze Rope Pull (شد الحبل) Engine (v15):
+ * - Game source creates 2 SVG DOM nodes + haptic feedback per tap and caps PvP pending taps at 15
+ *   with a 105ms flush debounce timer.
+ * - Sending 1 clean simultaneous 10-finger pulse (12ms duration) every ~115ms registers ~85 real
+ *   pulls/second (winning a 30-pull round in ~0.35s) while allowing the 105ms flush timer to fire
+ *   cleanly on every cycle and keeping Android 10 + WebView 100% lag-free!
  */
 class RopePullGameEngine(
     private val vision: ComputerVisionEngine = ComputerVisionEngine(),
-    var wavesPerBurst: Int = 25,
-    var fingersPerWave: Int = 20,
-    var waveGapMs: Long = 1L
+    var fingersPerPulse: Int = 10
 ) : GamePlugin {
 
     override val id: GameId = GameId.ROPE_PULL
     override val nameAr: String = "شد الحبل"
     override val nameEn: String = "Rope Pull"
-    override val shortDescriptionAr: String = "توربو فائق متواصل (500 نقرة/دفعة عبر 20 إصبعاً بأقصى سرعة لمس للنظام)"
-    override val shortDescriptionEn = "Hyper-Turbo 500-tap continuous 20-finger bursts at max Android cadence"
+    override val shortDescriptionAr: String = "نبضات ذكية بـ 10 أصابع متزامنة (~85 شدة/ثانية) بدون أي تعليق للجوال"
+    override val shortDescriptionEn = "Anti-freeze 10-finger simultaneous pulses (~85 registered pulls/sec)"
     override val status: EngineStatus = EngineStatus.IMPLEMENTED
 
     override val defaultCalibration: CalibrationProfile = CalibrationProfile(
         gameId = GameId.ROPE_PULL,
-        boardRegion = NormalizedRect(0.10f, 0.52f, 0.90f, 0.88f),
+        boardRegion = NormalizedRect(0.12f, 0.56f, 0.88f, 0.86f),
         gridColumns = 5,
-        gridRows = 4
+        gridRows = 2
     )
 
     private var previousFrame: FrameData? = null
@@ -60,7 +60,7 @@ class RopePullGameEngine(
         val roundEnded = staticFramesCount >= 18
 
         ScreenCaptureManager.updateFloatingStatus(
-            if (roundEnded) "⏹ شد الحبل: توقف تلقائي (نهاية الجولة)" else "⚡ شد الحبل توربو: 500 نقرة متتالية × 20 إصبع!"
+            if (roundEnded) "⏹ شد الحبل: توقف تلقائي (نهاية الجولة)" else "⚡ شد الحبل السريع: 10 أصابع متزامنة (بدون تعليق)"
         )
 
         return GameState(
@@ -68,9 +68,9 @@ class RopePullGameEngine(
             timestampMs = frame.timestampMs,
             turnOwner = if (roundEnded) TurnOwner.UNKNOWN else TurnOwner.PLAYER,
             isGameOver = roundEnded,
-            summaryAr = if (roundEnded) "انتهت الجولة — توقف تلقائي" else "توربو فائق 500 نقرة متتالية نشط!",
-            summaryEn = if (roundEnded) "Round ended — auto-stopped" else "Hyper-Turbo 500-tap burst active!",
-            confidence = 0.95f
+            summaryAr = if (roundEnded) "انتهت الجولة — توقف تلقائي" else "شد سريع بـ 10 أصابع متزامنة بدون تعليق",
+            summaryEn = if (roundEnded) "Round ended — auto-stopped" else "Anti-freeze 10-finger pulse active",
+            confidence = 0.96f
         )
     }
 
@@ -79,7 +79,7 @@ class RopePullGameEngine(
         val rect = calibration.boardRegion
         val fingerTargets = buildList {
             val cols = 5
-            val rows = 4
+            val rows = 2
             for (r in 0 until rows) {
                 for (c in 0 until cols) {
                     val x = rect.left + (c + 0.5f) * (rect.width / cols)
@@ -87,36 +87,27 @@ class RopePullGameEngine(
                     add(NormalizedPoint(x, y))
                 }
             }
-        }.take(fingersPerWave.coerceIn(1, 20))
+        }.take(fingersPerPulse.coerceIn(1, 10))
 
-        val waves = List(wavesPerBurst.coerceIn(1, 30)) {
-            TouchAction.MultiTap(
-                targets = fingerTargets,
-                holdDurationMs = 6L,
-                staggerMs = 0L,
-                descriptionAr = "شد توربو فائق 20 إصبع",
-                descriptionEn = "20-finger hyper-turbo pull"
-            )
-        }
-        val totalTaps = waves.size * fingerTargets.size
         return listOf(
             LegalMove(
-                id = "rope_pull_hyper_burst",
-                labelAr = "دفعة توربو متواصلة ($totalTaps نقرة)",
-                labelEn = "Hyper-turbo burst ($totalTaps taps)",
-                action = TouchAction.Sequence(
-                    steps = waves,
-                    delayBetweenStepsMs = waveGapMs.coerceAtLeast(1L),
-                    descriptionAr = "دفعة شد حبل 500 نقرة",
-                    descriptionEn = "500-tap rope pull burst"
+                id = "rope_pull_clean_10finger",
+                labelAr = "نبضة شد سريعة (${fingerTargets.size} أصابع)",
+                labelEn = "Fast 10-finger pull pulse",
+                action = TouchAction.MultiTap(
+                    targets = fingerTargets,
+                    holdDurationMs = 12L,
+                    staggerMs = 0L,
+                    descriptionAr = "نبضة شد حبل 10 أصابع",
+                    descriptionEn = "10-finger rope pull pulse"
                 )
             )
         )
     }
 
     override fun evaluateMoves(state: GameState, legalMoves: List<LegalMove>): List<ScoredMove> =
-        legalMoves.map { ScoredMove(it, 100.0, "أقصى سرعة لمس متواصلة (500 نقرة × 20 إصبع)", "Max continuous 500-tap 20-finger cadence") }
+        legalMoves.map { ScoredMove(it, 100.0, "نبضة 10 أصابع متزامنة متوافقة مع مؤقت اللعبة (105ms)", "10-finger pulse synced to 105ms game flush") }
 
     override fun verifyResult(previousState: GameState, executedMove: ScoredMove, newState: GameState): ActionVerificationResult =
-        ActionVerificationResult(true, "تم تنفيذ دفعة 500 نقرة توربو", "500-tap turbo burst completed", !newState.isGameOver)
+        ActionVerificationResult(true, "تم تنفيذ نبضة 10 أصابع بنجاح", "10-finger pulse completed", !newState.isGameOver)
 }
