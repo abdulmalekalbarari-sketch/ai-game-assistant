@@ -306,11 +306,7 @@ class ScreenCaptureService : Service() {
 
             if (isPaused) return
 
-            val prev = lastEmittedFrame
-            if (prev != null && visionEngine.computeFrameDifference(prev, frame) < 0.002f) {
-                ScreenCaptureManager.updateStatus { it.copy(framesSkippedStatic = it.framesSkippedStatic + 1) }
-                if (now - prev.timestampMs < 900L) return
-            }
+         
 
             lastEmittedFrame = frame
             ScreenCaptureManager.updateStatus {
